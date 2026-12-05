@@ -800,6 +800,102 @@ test("usage windows are always ordered 5h, week, then longer windows for every p
   assert.deepEqual(codex.windows.map((w) => w.label), ["5h", "week", "30d"]);
 });
 
+test("Claude per-model windows keep their label and stay out of the account-wide week slot", () => {
+  const now = new Date("2026-11-21T12:00:00Z");
+  const nowS = now.getTime() / 1000;
+  const raw = {
+    version: 1,
+    generated_at: now.toISOString(),
+    installed: { claude: true },
+    limits: { claude: {
+      five: { remaining: 50, resets_at: nowS + 3600 },
+      week: { remaining: 40, resets_at: nowS + 6 * 86400 },
+      week_fable: {
+        remaining: 30, resets_at: nowS + 6 * 86400,
+        window_minutes: 10080, label: "Fable week",
+      },
+      source: "cli",
+      read_at: nowS,
+    } },
+  };
+  const clean = validateCollectorResult(raw);
+  assert.equal(clean.limits.claude.week_fable.label, "Fable week");
+  const row = buildUsageRows([{ machine: null, result: clean }], now).find((item) => item.id === "claude");
+  assert.deepEqual(row.windows.map((window) => window.label), ["5h", "week", "Fable week"]);
+  assert.deepEqual(row.windows.map((window) => window.key), ["five", "week", "week_fable"]);
+  assert.equal(row.five, 50);
+  assert.equal(row.week, 40);
+});
+
+test("Claude windows round fractional remaining to whole percentages", () => {
+  const now = new Date("2026-11-21T12:00:00Z");
+  const nowS = now.getTime() / 1000;
+  const raw = {
+    version: 1,
+    generated_at: now.toISOString(),
+    installed: { claude: true },
+    limits: { claude: {
+      five: { remaining: 68.6, resets_at: nowS + 3600 },
+      week_fable: {
+        remaining: 69.4, resets_at: nowS + 6 * 86400,
+        window_minutes: 10080, label: "Fable week",
+      },
+      read_at: nowS,
+    } },
+  };
+  const clean = validateCollectorResult(raw);
+  assert.equal(clean.limits.claude.five.remaining, 68.6);
+  const row = buildUsageRows([{ machine: null, result: clean }], now).find((item) => item.id === "claude");
+  assert.equal(row.five, 69);
+  assert.equal(row.windows.find((window) => window.key === "five").remaining, 69);
+  assert.equal(row.windows.find((window) => window.key === "week_fable").remaining, 69);
+});
+
+test("Claude records without model windows keep the old two-window shape", () => {
+  const now = new Date("2026-11-21T12:00:00Z");
+  const nowS = now.getTime() / 1000;
+  const result = {
+    installed: { claude: true },
+    limits: { claude: {
+      five: { remaining: 50, resets_at: nowS + 3600 },
+      week: { remaining: 40, resets_at: nowS + 6 * 86400 },
+      read_at: nowS,
+    } },
+  };
+  const row = buildUsageRows([{ machine: null, result }], now).find((item) => item.id === "claude");
+  assert.deepEqual(row.windows.map((window) => window.label), ["5h", "week"]);
+  assert.equal(row.five, 50);
+  assert.equal(row.week, 40);
+});
+
+test("collector validation drops bad Claude window labels but keeps the window", () => {
+  const now = new Date("2026-11-21T12:00:00Z");
+  const nowS = now.getTime() / 1000;
+  const raw = (label) => ({
+    version: 1,
+    generated_at: now.toISOString(),
+    installed: { claude: true },
+    limits: { claude: {
+      five: { remaining: 50, resets_at: nowS + 3600 },
+      week: { remaining: 40, resets_at: nowS + 6 * 86400 },
+      week_fable: {
+        remaining: 30, resets_at: nowS + 6 * 86400, window_minutes: 10080, label,
+      },
+      read_at: nowS,
+    } },
+  });
+  for (const label of ["x".repeat(33), 42, null, ["Fable"]]) {
+    const clean = validateCollectorResult(raw(label));
+    assert.equal(clean.limits.claude.week_fable.label, undefined);
+    assert.equal(clean.limits.claude.week_fable.remaining, 30);
+    const row = buildUsageRows([{ machine: null, result: clean }], now).find((item) => item.id === "claude");
+    assert.ok(row.windows.every((window) => typeof window.label === "string"));
+    assert.ok(!row.windows.some((window) => window.label === "x".repeat(33)));
+  }
+  const exact = validateCollectorResult(raw("x".repeat(32)));
+  assert.equal(exact.limits.claude.week_fable.label, "x".repeat(32));
+});
+
 test("formatStaleAge and usage rows show staleness when limits are older than 10 minutes", () => {
   const now = new Date("2026-11-21T12:00:00Z");
   const nowS = now.getTime() / 1000;

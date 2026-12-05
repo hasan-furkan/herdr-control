@@ -134,7 +134,10 @@ function createDemoData(now) {
     five: windowLimit(five, offset), week: windowLimit(week, 4150), read_at: time(2) / 1000,
   });
   const limits = {
-    claude: quota(23, 61, 75),
+    claude: {
+      ...quota(23, 61, 75),
+      week_fable: { ...windowLimit(71, 4150), window_minutes: 10080, label: "Fable week" },
+    },
     codex: quota(74, 52, 150),
     antigravity: quota(89, 72, 210),
     opencode: {
