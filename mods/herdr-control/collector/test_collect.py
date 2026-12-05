@@ -59,6 +59,7 @@ class CollectorTests(unittest.TestCase):
             self.addCleanup(os.environ.__setitem__, "OPENCODE_GO_API_KEY", saved_key)
         for name in (
             "HERDR_CONTROL_OPENCODE_KEY_LOOKUP",
+            "HERDR_CONTROL_CLAUDE_PROBE",
             "XDG_DATA_HOME",
             "OPENCODE_DB",
             "APPDATA",
@@ -67,6 +68,11 @@ class CollectorTests(unittest.TestCase):
             saved = os.environ.pop(name, None)
             if saved is not None:
                 self.addCleanup(os.environ.__setitem__, name, saved)
+        # Never let a developer's installed Claude CLI run during the suite.
+        # Individual tests opt in by patching this lookup.
+        self._claude_lookup = patch.object(collect, "_find_claude_command", return_value=None)
+        self._claude_lookup.start()
+        self.addCleanup(self._claude_lookup.stop)
 
     def test_ssh_config_hosts_collect_only_literal_aliases(self):
         config = self.home / ".ssh" / "config"
@@ -1073,6 +1079,236 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(result["source"], "cli")
         legacy = {"response": "Gemini\tFive hour\t87%\t2026-11-20T18:00:00Z\nGemini\tWeekly\t46%"}
         self.assertEqual(collect._parse_agy_limits(legacy, self.now), result)
+
+    def claude_reply(self, payload, subtype="success"):
+        return json.dumps({
+            "type": "control_response",
+            "response": {"subtype": subtype, "response": payload},
+        }) + "\n"
+
+    def claude_payload(self, models="absent"):
+        limits = {
+            "five_hour": {"utilization": 20, "resets_at": "2026-12-05T15:40:00+00:00"},
+            "seven_day": {"utilization": 40, "resets_at": "2026-12-11T17:00:00+00:00"},
+        }
+        if models != "absent":
+            limits["model_scoped"] = models
+        return {
+            "subscription_type": "fake-subscription",
+            "rate_limits_available": True,
+            "rate_limits": limits,
+        }
+
+    def test_claude_usage_parses_account_and_model_windows(self):
+        payload = self.claude_payload(models=[{
+            "display_name": "Fable",
+            "utilization": 25,
+            "utilization_precise": 24.7,
+            "resets_at": "2026-12-11T17:00:00+00:00",
+        }])
+        five_at, _ = collect._parse_iso_to_epoch("2026-12-05T15:40:00+00:00")
+        week_at, _ = collect._parse_iso_to_epoch("2026-12-11T17:00:00+00:00")
+        self.assertEqual(collect._parse_claude_usage_output(self.claude_reply(payload)), {
+            "five": {"remaining": 80.0, "resets_at": five_at, "window_minutes": 300},
+            "week": {"remaining": 60.0, "resets_at": week_at, "window_minutes": 10080},
+            "week_fable": {
+                "remaining": 75.3,
+                "resets_at": week_at,
+                "window_minutes": 10080,
+                "label": "Fable week",
+            },
+        })
+
+    def test_claude_usage_accepts_missing_null_and_empty_model_windows(self):
+        for models in ("absent", None, []):
+            with self.subTest(models=models):
+                windows = collect._parse_claude_usage_output(
+                    self.claude_reply(self.claude_payload(models))
+                )
+                self.assertEqual(set(windows), {"five", "week"})
+
+    def test_claude_usage_rejects_null_and_non_success_replies(self):
+        payload = {"rate_limits_available": False, "rate_limits": None}
+        self.assertEqual(collect._parse_claude_usage_output(self.claude_reply(payload)), {})
+        self.assertIsNone(collect._parse_claude_usage_output(
+            self.claude_reply(self.claude_payload(), subtype="error")
+        ))
+        self.assertIsNone(collect._parse_claude_usage_output('{"type":"control_response",'))
+
+    def test_claude_usage_skips_malformed_json_lines(self):
+        valid = self.claude_reply(self.claude_payload()).rstrip("\n")
+        stdout = 'not-json\n{"type":"control_response",\n' + valid + "\n"
+        windows = collect._parse_claude_usage_output(stdout)
+        self.assertEqual(set(windows), {"five", "week"})
+
+    def test_claude_model_slug_and_label_rules(self):
+        week_at = "2026-12-11T17:00:00+00:00"
+        rows = [
+            {"display_name": "  Fable Pro 2  ", "utilization": 10, "resets_at": week_at},
+            {"display_name": "!!!", "utilization": 11, "resets_at": week_at},
+            {"display_name": 123, "utilization": 12, "resets_at": week_at},
+            {"display_name": "No Percent", "resets_at": week_at},
+            {"display_name": "a" * 40, "utilization": 13, "resets_at": week_at},
+            {"display_name": "Fourth", "utilization": 14, "resets_at": week_at},
+            {"display_name": "Fifth", "utilization": 15, "resets_at": week_at},
+        ]
+        windows = collect._claude_usage_windows({"rate_limits": {"model_scoped": rows}})
+        self.assertEqual(
+            list(windows),
+            ["week_fable_pro_2", "week_" + "a" * 40, "week_fourth", "week_fifth"],
+        )
+        self.assertEqual(windows["week_fable_pro_2"]["label"], "Fable Pro 2 week")
+        self.assertEqual(windows["week_" + "a" * 40]["label"], "a" * 24 + " week")
+
+    def test_claude_probe_uses_the_control_request_and_caches_for_300_seconds(self):
+        stdout = self.claude_reply(self.claude_payload())
+        errors = []
+        with patch.object(collect, "_find_claude_command", return_value="claude"), \
+                patch.dict(os.environ, {}, clear=True), \
+                patch.object(collect, "_run", return_value=subprocess.CompletedProcess([], 0, stdout, "")) as run:
+            first = collect._probe_claude_usage(self.cache, self.now, errors, home=self.home)
+            second = collect._probe_claude_usage(self.cache, self.now + 299, errors, home=self.home)
+            third = collect._probe_claude_usage(self.cache, self.now + 300, errors, home=self.home)
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(first, second)
+        self.assertEqual(first["read_at"], self.now)
+        self.assertEqual(third["read_at"], self.now + 300)
+        self.assertEqual(errors, [])
+        args, kwargs = run.call_args_list[0]
+        self.assertEqual(args[0], [
+            "claude", "-p", "--no-session-persistence", "--setting-sources=",
+            "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+        ])
+        self.assertEqual(kwargs["timeout"], collect.CLAUDE_USAGE_TIMEOUT)
+        self.assertEqual(kwargs["cwd"], str(self.cache))
+        self.assertEqual(kwargs["input_text"], collect.CLAUDE_USAGE_REQUEST)
+
+    def test_claude_probe_cooldown_applies_after_a_failure(self):
+        errors = []
+        with patch.object(collect, "_find_claude_command", return_value="claude"), \
+                patch.dict(os.environ, {}, clear=True), \
+                patch.object(collect, "_run", side_effect=OSError) as run:
+            self.assertIsNone(collect._probe_claude_usage(self.cache, self.now, errors, home=self.home))
+            self.assertIsNone(collect._probe_claude_usage(self.cache, self.now + 299, errors, home=self.home))
+            self.assertEqual(run.call_count, 1)
+            self.assertIsNone(collect._probe_claude_usage(self.cache, self.now + 300, errors, home=self.home))
+            self.assertEqual(run.call_count, 2)
+        self.assertEqual(errors[0], "limits.claude: OSError")
+        self.assertEqual(collect._read_cache(self.cache / "claude-usage.json"), {
+            "fetched_at": self.now + 300,
+            "windows": None,
+        })
+
+    def test_claude_probe_can_be_disabled(self):
+        with patch.dict(os.environ, {"HERDR_CONTROL_CLAUDE_PROBE": "0"}, clear=True), \
+                patch.object(collect, "_find_claude_command", return_value="claude"), \
+                patch.object(collect, "_run", side_effect=AssertionError("claude probe ran")) as run:
+            self.assertIsNone(collect._probe_claude_usage(self.cache, self.now, [], home=self.home))
+        run.assert_not_called()
+        self.assertFalse((self.cache / "claude-usage.json").exists())
+
+    def test_claude_usage_cache_contains_only_normalized_windows(self):
+        stdout = self.claude_reply(self.claude_payload(models=[{
+            "display_name": "Fable",
+            "utilization": 25,
+            "resets_at": "2026-12-11T17:00:00+00:00",
+        }]))
+        with patch.object(collect, "_find_claude_command", return_value="claude"), \
+                patch.dict(os.environ, {}, clear=True), \
+                patch.object(collect, "_run", return_value=subprocess.CompletedProcess([], 0, stdout, "")):
+            collect._probe_claude_usage(self.cache, self.now, [], home=self.home)
+        text = (self.cache / "claude-usage.json").read_text(encoding="utf-8")
+        cached = json.loads(text)
+        self.assertEqual(set(cached), {"fetched_at", "windows"})
+        self.assertEqual(cached["fetched_at"], self.now)
+        self.assertNotIn("subscription_type", text)
+        self.assertNotIn("rate_limits", text)
+        self.assertNotIn("display_name", text)
+        self.assertNotIn("five_hour", text)
+
+    def test_claude_limits_merge_uses_newer_window_and_keeps_model_window(self):
+        file_at = self.now - 1000
+        self.write_json(".claude/limits-claude.json", {"at": file_at, "claude": {
+            "five": {"remaining": 80, "resets_at": None},
+            "week": {"remaining": 60, "resets_at": None},
+        }})
+        probe_at = self.now - 100
+        self.assertTrue(collect._write_json_atomic(self.cache / "claude-usage.json", {
+            "fetched_at": probe_at,
+            "windows": {
+                "five": {"remaining": 70, "resets_at": None, "window_minutes": 300},
+                "week_fable": {
+                    "remaining": 50, "resets_at": None,
+                    "window_minutes": 10080, "label": "Fable week",
+                },
+            },
+        }))
+        with patch.object(collect, "_probe_agy_limits", return_value=None), \
+                patch.object(collect, "codex_limits", return_value=None), \
+                patch.object(collect, "opencode_limits", return_value=None):
+            claude = collect.collect_limits(self.cache, [], self.home, self.now)["claude"]
+        self.assertEqual(claude["five"]["remaining"], 70.0)
+        self.assertEqual(claude["week"]["remaining"], 60.0)
+        self.assertEqual(claude["week_fable"], {
+            "remaining": 50.0, "resets_at": None,
+            "window_minutes": 10080, "label": "Fable week",
+        })
+        self.assertEqual(claude["read_at"], probe_at)
+        self.assertEqual(claude["source"], "cli")
+
+    def test_claude_limits_merge_lets_a_newer_file_window_win(self):
+        probe_at = self.now - 200
+        self.assertTrue(collect._write_json_atomic(self.cache / "claude-usage.json", {
+            "fetched_at": probe_at,
+            "windows": {
+                "five": {"remaining": 70, "resets_at": None, "window_minutes": 300},
+                "week_fable": {
+                    "remaining": 50, "resets_at": None,
+                    "window_minutes": 10080, "label": "Fable week",
+                },
+            },
+        }))
+        file_at = self.now - 50
+        self.write_json(".claude/limits-claude.json", {"at": file_at, "claude": {
+            "five": {"remaining": 65, "resets_at": None},
+            "week": {"remaining": 55, "resets_at": None},
+        }})
+        with patch.object(collect, "_probe_agy_limits", return_value=None), \
+                patch.object(collect, "codex_limits", return_value=None), \
+                patch.object(collect, "opencode_limits", return_value=None):
+            claude = collect.collect_limits(self.cache, [], self.home, self.now)["claude"]
+        self.assertEqual(claude["five"]["remaining"], 65.0)
+        self.assertEqual(claude["week"]["remaining"], 55.0)
+        self.assertEqual(claude["week_fable"]["remaining"], 50.0)
+        self.assertEqual(claude["read_at"], file_at)
+        self.assertEqual(claude["source"], "cli")
+
+    def test_claude_limits_use_a_single_source_unchanged(self):
+        file_at = self.now - 50
+        self.write_json(".claude/limits-claude.json", {"at": file_at, "claude": {
+            "five": {"remaining": 65, "resets_at": None},
+        }})
+        with patch.object(collect, "_probe_agy_limits", return_value=None), \
+                patch.object(collect, "codex_limits", return_value=None), \
+                patch.object(collect, "opencode_limits", return_value=None):
+            claude = collect.collect_limits(self.cache, [], self.home, self.now)["claude"]
+        self.assertEqual(claude["five"]["remaining"], 65.0)
+        self.assertEqual(claude["read_at"], file_at)
+        self.assertEqual(claude["source"], "file")
+
+        path = self.home / ".claude" / "limits-claude.json"
+        path.unlink()
+        self.assertTrue(collect._write_json_atomic(self.cache / "claude-usage.json", {
+            "fetched_at": self.now - 100,
+            "windows": {"five": {"remaining": 70, "resets_at": None, "window_minutes": 300}},
+        }))
+        with patch.object(collect, "_probe_agy_limits", return_value=None), \
+                patch.object(collect, "codex_limits", return_value=None), \
+                patch.object(collect, "opencode_limits", return_value=None):
+            claude = collect.collect_limits(self.cache, [], self.home, self.now)["claude"]
+        self.assertEqual(claude["five"]["remaining"], 70.0)
+        self.assertEqual(claude["read_at"], self.now - 100)
+        self.assertEqual(claude["source"], "cli")
 
 
 if __name__ == "__main__":

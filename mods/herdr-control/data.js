@@ -17,6 +17,7 @@ const counter = (value) => boundedNumber(value);
 const integer = (value) => Number.isSafeInteger(value) ? value : undefined;
 const portNumber = (value) => Number.isInteger(value) && value > 0 && value <= 65535 ? value : undefined;
 const percent = (value) => boundedNumber(value, 100);
+const displayPercent = (value) => Math.max(0, Math.min(100, Math.round(value)));
 const boolean = (value) => typeof value === "boolean" ? value : undefined;
 const oneOf = (...values) => (value) => values.includes(value) ? value : undefined;
 const dateString = (value) =>
@@ -54,14 +55,17 @@ function arrayOf(validate) {
 const peerFields = { name: boundedString, ip: boundedString, os: boundedString };
 const sshHosts = arrayOf(objectOf({ alias: boundedString, hostname: boundedString }, ["alias", "hostname"]));
 const provider = oneOf("claude", "codex", "opencode", "antigravity");
-const limitWindow = objectOf({ remaining: percent, resets_at: counter }, ["remaining"]);
+const windowLabel = (value) => typeof value === "string" && value.length <= 32 ? value : undefined;
+const limitWindow = objectOf({ remaining: percent, resets_at: counter, label: windowLabel }, ["remaining"]);
 const providerLimit = (value) => {
   if (!record(value)) return undefined;
   const clean = {};
   for (const [key, item] of Object.entries(value)) {
     if (key === "read_at") { clean.read_at = counter(item); continue; }
-    if (!/^[a-z][a-z0-9_]{0,30}$/.test(key) || !record(item)) continue;
-    const win = objectOf({ remaining: percent, resets_at: counter, window_minutes: counter }, ["remaining"])(item);
+    if (!/^[a-z][a-z0-9_]{0,63}$/.test(key) || !record(item)) continue;
+    const win = objectOf({
+      remaining: percent, resets_at: counter, window_minutes: counter, label: windowLabel,
+    }, ["remaining"])(item);
     if (win) clean[key] = win;
   }
   return Object.keys(clean).some((key) => key !== "read_at") ? clean : undefined;
@@ -416,20 +420,29 @@ export function buildUsageRows(entries, now = new Date()) {
     }
     const tokens = providers.get(id);
     if (!installed && !limits && !tokens && !limitNotice) return [];
+    const hasLabel = (value) => typeof value?.label === "string" && value.label.length > 0;
+    const labelOf = (key, value) => hasLabel(value)
+      ? value.label
+      : id === "opencode" && key === "month" ? "month" : codexWindowLabel(value.window_minutes, key);
     const windows = Object.entries(limits ?? {})
       .filter(([key, value]) => key !== "read_at" && Number.isFinite(value?.remaining))
+      .sort(([aKey, aValue], [bKey, bValue]) => {
+        const priority = (key, value) => {
+          const label = labelOf(key, value);
+          if (label === "5h") return 0;
+          if (label === "week") return 1;
+          return hasLabel(value) ? 2 : 3;
+        };
+        return priority(aKey, aValue) - priority(bKey, bValue);
+      })
       .map(([key, value]) => ({
         key,
-        label: id === "opencode" && key === "month" ? "month" : codexWindowLabel(value.window_minutes, key),
-        remaining: value.remaining,
+        label: labelOf(key, value),
+        remaining: displayPercent(value.remaining),
         resets_at: value.resets_at,
         countdown: formatResetCountdown(value.resets_at, nowS),
         ...(value.status ? { status: value.status } : {}),
-      }))
-      .sort((a, b) => {
-        const priority = (label) => label === "5h" ? 0 : label === "week" ? 1 : 2;
-        return priority(a.label) - priority(b.label);
-      });
+      }));
     if (id === "opencode") {
       const limited = windows.find((window) => window.status === "rate-limited");
       if (limited) {
@@ -439,8 +452,8 @@ export function buildUsageRows(entries, now = new Date()) {
         limitNotice = `${logReached.window} limit reached · resets ${MONTHS_SHORT[resetDate.getMonth()]} ${resetDate.getDate()}`;
       }
     }
-    const fiveWindow = windows.find((window) => window.label === "5h");
-    const weekWindow = windows.find((window) => window.label === "week");
+    const fiveWindow = windows.find((window) => window.key === "five");
+    const weekWindow = windows.find((window) => window.key === "week");
     const countdown = fiveWindow?.countdown ?? "—";
     const staleAge = formatStaleAge(limits?.read_at, nowS);
     const goSpend = id === "opencode" ? estimateOpenCodeGoSpend(entries, now) : null;

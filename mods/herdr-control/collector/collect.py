@@ -65,6 +65,17 @@ AGY_CACHE_TTL_WINDOWS_S = 3600
 AGY_CACHE_TTL_UNIX_S = 300
 AGY_CACHE_TTL_S = AGY_CACHE_TTL_WINDOWS_S if IS_WINDOWS else AGY_CACHE_TTL_UNIX_S
 AGY_PROBE_COOLDOWN_S = 60
+CLAUDE_USAGE_TIMEOUT = 15
+CLAUDE_USAGE_INTERVAL = 300
+CLAUDE_USAGE_MODEL_WINDOW_MINUTES = 10080
+CLAUDE_USAGE_MAX_MODELS = 4
+CLAUDE_USAGE_PROBE_ENV = "HERDR_CONTROL_CLAUDE_PROBE"
+# A supported control request: it asks the CLI for local quota state and never a model turn.
+CLAUDE_USAGE_REQUEST = json.dumps({
+    "type": "control_request",
+    "request_id": "u1",
+    "request": {"subtype": "get_usage", "skip_behaviors": True},
+}, separators=(",", ":")) + "\n"
 
 
 def agy_cache_ttl_seconds(is_windows=None):
@@ -106,7 +117,7 @@ def _now_iso():
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
-def _run(cmd, timeout=CMD_TIMEOUT):
+def _run(cmd, timeout=CMD_TIMEOUT, input_text=None, cwd=None):
     """Drain both pipes concurrently, with a combined byte limit and deadline."""
     deadline = time.monotonic() + timeout
     output = (bytearray(), bytearray())
@@ -139,10 +150,20 @@ def _run(cmd, timeout=CMD_TIMEOUT):
                     done.set()
 
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            bufsize=0, creationflags=CREATE_NO_WINDOW)
+                            stdin=subprocess.PIPE if input_text is not None else None,
+                            cwd=cwd, bufsize=0, creationflags=CREATE_NO_WINDOW)
     try:
         for pipe, buffer in zip((proc.stdout, proc.stderr), output):
             Thread(target=drain, args=(pipe, buffer), daemon=True).start()
+        if input_text is not None:
+            try:
+                proc.stdin.write(input_text.encode("utf-8", "replace"))
+                proc.stdin.close()
+            except (OSError, ValueError):
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
         if not done.wait(max(0, deadline - time.monotonic())):
             raise subprocess.TimeoutExpired(cmd, timeout)
         if failures:
@@ -2288,6 +2309,8 @@ def _limit_record(windows, read_at, source="file"):
         if parsed:
             if _number(window.get("window_minutes")):
                 parsed["window_minutes"] = window["window_minutes"]
+            if isinstance(window.get("label"), str) and window["label"]:
+                parsed["label"] = window["label"]
             out[name] = parsed
     if not any(out.values()):
         return None
@@ -2964,11 +2987,189 @@ def _probe_agy_limits(cache_dir, now, errors, agy_root=None):
         return None
 
 
+def _command_search_path(home=None):
+    base_home = Path.home() if home is None else Path(home)
+    return os.pathsep.join(
+        p for p in (
+            os.environ.get("PATH", ""),
+            str(base_home / ".opencode" / "bin"),
+            str(base_home / ".local" / "bin"),
+        ) if p
+    )
+
+
+def _find_claude_command(home=None):
+    return shutil.which("claude", path=_command_search_path(home))
+
+
+def _claude_usage_window(item, minutes=None):
+    if not isinstance(item, dict):
+        return None
+    used = item.get("utilization_precise")
+    if not _number(used):
+        used = item.get("utilization")
+    if not _number(used):
+        return None
+    reset = item.get("resets_at")
+    try:
+        reset, _ = _parse_any_ts(reset)
+    except (OverflowError, OSError, ValueError):
+        reset = None
+    window = _limit_window(100 - used, reset)
+    if window and minutes is not None:
+        window["window_minutes"] = minutes
+    return window
+
+
+def _claude_model_slug(display_name):
+    return "_".join(re.findall(r"[a-z0-9]+", display_name.lower()))
+
+
+def _claude_usage_windows(payload):
+    """Normalize the get_usage reply. Only account and model windows survive."""
+    if not isinstance(payload, dict):
+        return {}
+    limits = payload.get("rate_limits")
+    if not isinstance(limits, dict):
+        return {}
+    windows = {}
+    for key, api_name, minutes in (
+        ("five", "five_hour", 300),
+        ("week", "seven_day", 10080),
+    ):
+        window = _claude_usage_window(limits.get(api_name), minutes)
+        if window:
+            windows[key] = window
+
+    models = limits.get("model_scoped")
+    if isinstance(models, list):
+        count = 0
+        for row in models:
+            if count >= CLAUDE_USAGE_MAX_MODELS:
+                break
+            if not isinstance(row, dict):
+                continue
+            name = row.get("display_name")
+            if not isinstance(name, str):
+                continue
+            name = name.strip()
+            slug = _claude_model_slug(name)
+            if not slug:
+                continue
+            window = _claude_usage_window(row, CLAUDE_USAGE_MODEL_WINDOW_MINUTES)
+            if not window:
+                continue
+            key = f"week_{slug}"
+            if key in windows:
+                continue
+            window["label"] = f"{name[:24].strip()} week"
+            windows[key] = window
+            count += 1
+    return windows
+
+
+def _parse_claude_usage_output(text):
+    """Pick the first successful control_response line; ignore malformed lines."""
+    if not isinstance(text, str):
+        return None
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or "control_response" not in line:
+            continue
+        try:
+            obj = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(obj, dict) or obj.get("type") != "control_response":
+            continue
+        response = obj.get("response")
+        if not isinstance(response, dict) or response.get("subtype") != "success":
+            continue
+        payload = response.get("response")
+        if not isinstance(payload, dict):
+            payload = response
+        return _claude_usage_windows(payload)
+    return None
+
+
+def _probe_claude_usage(cache_dir, now, errors, home=None):
+    if os.environ.get(CLAUDE_USAGE_PROBE_ENV, "").strip().lower() == "0":
+        return None
+    path = cache_dir / "claude-usage.json"
+    cached = _read_cache(path)
+    fetched_at = cached.get("fetched_at") if isinstance(cached, dict) else None
+    if _number(fetched_at) and 0 <= now - fetched_at < CLAUDE_USAGE_INTERVAL:
+        return _limit_record(cached.get("windows"), fetched_at, source="cli")
+    claude_bin = _find_claude_command(home)
+    if not claude_bin:
+        return None
+
+    # Start the cooldown before calling the CLI, even when the probe fails.
+    _write_json_atomic(path, {"fetched_at": now, "windows": None})
+    try:
+        res = _run(
+            [claude_bin, "-p", "--no-session-persistence", "--setting-sources=",
+             "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"],
+            timeout=CLAUDE_USAGE_TIMEOUT,
+            input_text=CLAUDE_USAGE_REQUEST,
+            cwd=str(cache_dir),
+        )
+        if res.returncode != 0:
+            errors.append(f"limits.claude: claude exited {res.returncode}")
+            return None
+        windows = _parse_claude_usage_output(res.stdout)
+        _write_json_atomic(path, {"fetched_at": now, "windows": windows or None})
+        return _limit_record(windows, now, source="cli")
+    except Exception as exc:
+        errors.append(_short_err("limits.claude", exc))
+        return None
+
+
+def _merge_claude_limits(file_record, probe_record):
+    """Keep per-window newest source; model windows only exist in the probe."""
+    records = [record for record in (file_record, probe_record) if record]
+    if not records:
+        return None
+    if len(records) == 1:
+        return records[0]
+    merged = {}
+    keys = {
+        key
+        for record in records
+        for key, window in record.items()
+        if key not in ("source", "read_at") and isinstance(window, dict)
+    }
+    for key in keys:
+        chosen, chosen_at = None, 0
+        for record in (file_record, probe_record):
+            window = record.get(key) if record else None
+            if not isinstance(window, dict):
+                continue
+            at = record.get("read_at")
+            at = at if _number(at) else 0
+            if chosen is None or at > chosen_at:
+                chosen, chosen_at = window, at
+        if chosen is not None:
+            merged[key] = chosen
+    read_at = max(
+        record.get("read_at") if _number(record.get("read_at")) else 0
+        for record in records
+    )
+    return _limit_record(merged, read_at, source="cli")
+
+
 def collect_limits(cache_dir, errors, home=None, now=None, *, notes=None):
     home = Path.home() if home is None else home
     now = time.time() if now is None else now
     claude_dir = home / ".claude"
-    claude = _fresh_limits_file(claude_dir / "limits-claude.json", now, 6 * 3600)
+    claude_file = _fresh_limits_file(claude_dir / "limits-claude.json", now, 6 * 3600)
+    claude_file_record = (
+        _limit_record(claude_file.get("claude"), claude_file["at"]) if claude_file else None
+    )
+    claude = _merge_claude_limits(
+        claude_file_record,
+        _probe_claude_usage(cache_dir, now, errors, home=home),
+    )
     agy = _fresh_limits_file(claude_dir / "limits.json", now, 3600)
     if agy is None:
         antigravity = _probe_agy_limits(cache_dir, now, errors, agy_root=home / ".gemini" / "antigravity-cli")
@@ -2976,7 +3177,7 @@ def collect_limits(cache_dir, errors, home=None, now=None, *, notes=None):
         groups = agy.get("agy")
         antigravity = _limit_record(groups.get("gemini"), agy["at"]) if isinstance(groups, dict) else None
     return {
-        "claude": _limit_record(claude.get("claude"), claude["at"]) if claude else None,
+        "claude": claude,
         "codex": codex_limits(home, cache_dir, now, notes),
         "antigravity": antigravity,
         "opencode": opencode_limits(home, now, cache_dir, errors, notes),
@@ -2986,9 +3187,7 @@ def collect_limits(cache_dir, errors, home=None, now=None, *, notes=None):
 def collect_installed(errors, home=None):
     cmds = ("claude", "opencode", "codex", "agy", "pi", "gemini")
     base_home = Path.home() if home is None else Path(home)
-    search_path = os.pathsep.join(
-        p for p in (os.environ.get("PATH", ""), str(base_home / ".opencode" / "bin"), str(base_home / ".local" / "bin")) if p
-    )
+    search_path = _command_search_path(base_home)
     try:
         return {cmd: shutil.which(cmd, path=search_path) is not None for cmd in cmds}
     except Exception as exc:
