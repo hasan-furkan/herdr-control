@@ -190,7 +190,7 @@ export function validateCollectorResult(value, { remote = false } = {}) {
   return Object.keys(sections).length > 0 || errors?.length > 0 || notes?.length > 0 ? clean : null;
 }
 
-export const SCREENS = ["overview", "spaces", "machines", "ports", "agents", "approvals"];
+export const SCREENS = ["overview", "spaces", "machines", "ports", "agents", "images", "approvals"];
 
 export const SCREEN_TITLES = {
   overview: "Overview",
@@ -198,6 +198,7 @@ export const SCREEN_TITLES = {
   machines: "Machines",
   ports: "Ports",
   agents: "Agents",
+  images: "Images",
   approvals: "Approvals",
 };
 

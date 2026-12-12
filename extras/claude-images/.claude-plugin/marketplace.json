@@ -1,0 +1,11 @@
+{
+  "name": "herdr-control-images",
+  "description": "Local Herdr Control plugins",
+  "owner": { "name": "Herdr Control" },
+  "plugins": [
+    {
+      "name": "herdr-images",
+      "source": "./"
+    }
+  ]
+}

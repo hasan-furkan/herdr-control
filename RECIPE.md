@@ -72,7 +72,7 @@ claude plugin marketplace add /path/to/herdr-control/extras/claude-limits
 claude plugin install herdr-usage-limits@herdr-control-local --scope user
 ```
 
-Use the actual absolute path to this checkout. On update, refresh the local marketplace and plugin:
+Use the actual absolute path to this checkout. After installing or updating the plugin, tell the user to run `/reload-plugins` in each open Claude Code session; new sessions need nothing. On update, refresh the local marketplace and plugin:
 
 ```sh
 claude plugin marketplace update herdr-control-local
@@ -87,3 +87,30 @@ claude plugin marketplace remove herdr-control-local
 ```
 
 Plugin enablement is managed by Claude Code's plugin system. The install does not write the user's `settings.json` directly or change the status line, hooks, or other plugins.
+
+## Claude Code images plugin (optional)
+
+Images pasted with Herdr appear in the Images screen without this plugin. The plugin adds the images pasted straight into Claude Code (it reads the clipboard itself) and the images Claude Code reads. It is opt-in: ask the user before installing it, and skip it silently when `claude` is absent. The mod files for the Images screen (`images.js`, `images/scan.py`, `screens/images.js`, `screens/image-viewer.js`, and the icon and demo images) come with the `herdr-control` mod folder, so an update of that folder updates them.
+
+After a successful `Read` of an image file, the plugin writes one small JSON file with the time, terminal, and path to `image-events` in the collector cache folder (`%LOCALAPPDATA%\herdr-control` on Windows, `~/.cache/herdr-control` elsewhere). It makes no network call, starts no process, never delays the tool, and writes only to `image-events` in the collector cache folder. For an image pasted into Claude Code it also saves a copy of the picture (`claude-paste-*`) and an event there when the prompt is sent (waiting at most 1.5 s for the picture; Herdr's own pastes are skipped to avoid doubles); the scanner imports the copy and removes it. Install it at user scope; new Claude sessions pick it up, and sessions that are already open need `/reload-plugins` once:
+
+```sh
+claude plugin marketplace add /path/to/herdr-control/extras/claude-images
+claude plugin install herdr-images@herdr-control-images --scope user
+```
+
+Use the actual absolute path to this checkout. On update, refresh the local marketplace and plugin:
+
+```sh
+claude plugin marketplace update herdr-control-images
+claude plugin update herdr-images@herdr-control-images --scope user
+```
+
+To uninstall, remove only this plugin and its local marketplace registration:
+
+```sh
+claude plugin uninstall herdr-images@herdr-control-images --scope user
+claude plugin marketplace remove herdr-control-images
+```
+
+Uninstalling leaves two data folders: `image-events` in the collector cache folder and `data/herdr-control/images` in the Herdr app home (the copies and thumbnails). Delete them only if the user asks. Plugin enablement is managed by Claude Code's plugin system; `claude plugin install` records the plugin and its marketplace in Claude Code's own settings; it changes no status line, hooks, or other plugins.

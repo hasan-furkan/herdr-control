@@ -17,6 +17,9 @@ import {
   nextCommand,
   theme,
   checking,
+  openOverlay,
+  closeOverlay,
+  settings,
   window as hostWindow,
 } from "herdr";
 import * as palette from "./palette.js";
@@ -33,6 +36,15 @@ import {
   startView,
 } from "./nav.js";
 import { startCollector } from "./collector.js";
+import {
+  PAGE_SIZE,
+  imageKey,
+  imagesFor,
+  imagesSnapshot,
+  startImages,
+  stepImage,
+  toggleCompare,
+} from "./images.js";
 import { dashboardFocus, dashboardSpaces, readDashboard } from "./source.js";
 import { dashboardNow, isDemo, setDemo } from "./demo-mode.js";
 import { TOGGLE_DEMO_COMMAND } from "./demo.js";
@@ -61,6 +73,8 @@ import { renderPorts } from "./screens/ports.js";
 import { renderAgents, AGENTS_TABS } from "./screens/agents.js";
 import { renderApprovals } from "./screens/approvals.js";
 import { renderAside } from "./screens/aside.js";
+import { renderImages } from "./screens/images.js";
+import { renderImageViewer } from "./screens/image-viewer.js";
 
 const { PALETTE, SIZES, RADII, monoFont, textFont, monoTheme } = palette;
 const { SCREENS, SCREEN_TITLES, RANGE_OPTIONS, formatClock, buildShellSummary } = dataModule;
@@ -199,6 +213,10 @@ export default class HerdrControl extends View {
       this.part = "status";
       return;
     }
+    if (p.part === "image-viewer") {
+      this.initViewer(p, cx);
+      return;
+    }
     const hasGoto = typeof p?.goto === "string" && p.goto.length > 0;
     const isTerminalView = p?.view === "terminal";
 
@@ -269,6 +287,11 @@ export default class HerdrControl extends View {
     this.spacesError = null;
     this.navTerminalError = null;
     this.dockerLogError = null;
+    this.images = null;
+    this.imagesScope = "terminal";
+    this.imagesLimit = PAGE_SIZE;
+    this.imagesCompare = [];
+    this.imagesWidth = null;
 
     // The panel and full tab both own their dashboard navigation and use the same collector path.
     this.part =
@@ -303,7 +326,10 @@ export default class HerdrControl extends View {
     }
 
     if (!checking()) {
-      cx.timer.every(30000, (tickCx) => tickCx.notify());
+      cx.timer.every(30000, (tickCx) => {
+        tickCx.notify();
+        this.images?.retry(tickCx);
+      });
       this.collector = startCollector(this.part, cx);
       if (this.part === "nav" || this.part === null) {
         if (isDemo()) {
@@ -333,6 +359,7 @@ export default class HerdrControl extends View {
       if (!enableDemo) {
         this.restoreLegacyStatus();
         this.collector?.trigger(cx);
+        this.images?.trigger(cx);
       }
       cx.notify();
     } else if (command === "stream-on" || command === "stream-off") {
@@ -350,6 +377,121 @@ export default class HerdrControl extends View {
         this.selectScreen(target, cx);
       }
     }
+  }
+
+  initViewer(p, cx) {
+    this.part = "image-viewer";
+    this.viewer = {
+      id: typeof p.id === "string" ? p.id : null,
+      compare: Array.isArray(p.compare) && p.compare.length === 2 ? p.compare.map(String) : null,
+      mode: "fit",
+      area: null,
+    };
+    this.overlayId = typeof p.overlay === "string" ? p.overlay : null;
+    this.viewerFocus = null;
+    try {
+      this.viewerFocus = cx.focus_handle();
+      this.viewerFocus.focus();
+    } catch {}
+  }
+
+  refocusViewer() {
+    try {
+      this.viewerFocus?.focus();
+    } catch {}
+  }
+
+  closeViewer() {
+    if (this.overlayId) {
+      try {
+        closeOverlay(this.overlayId);
+      } catch {}
+    }
+  }
+
+  viewerZoom() {
+    if (isDemo()) return 1;
+    try {
+      const zoom = Number(settings()?.zoom);
+      return Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
+    } catch {
+      return 1;
+    }
+  }
+
+  stepViewer(delta, cx) {
+    const view = this.viewer;
+    const items = imagesSnapshot().items;
+    const current = items.find((item) => imageKey(item) === view.id);
+    if (!current) return;
+    view.id = stepImage(imagesFor(items, current.terminal), view.id, delta);
+    this.refocusViewer();
+    cx.notify();
+  }
+
+  renderViewer(cx) {
+    const view = this.viewer;
+    const zoom = this.viewerZoom();
+    return renderImageViewer({
+      ui: uiModule,
+      palette,
+      snapshot: imagesSnapshot(),
+      now: dashboardNow(),
+      streaming: isStreaming(),
+      id: view.id,
+      compare: view.compare,
+      mode: view.mode,
+      zoom,
+      area: view.area,
+      focus: this.viewerFocus,
+      onArea: (size, sizeCx) => {
+        const next = { w: Math.round(size.width / zoom), h: Math.round(size.height / zoom) };
+        if (view.area?.w === next.w && view.area?.h === next.h) return;
+        view.area = next;
+        sizeCx.notify();
+      },
+      onMode: (mode, clickCx) => {
+        view.mode = mode;
+        this.refocusViewer();
+        clickCx.notify();
+      },
+      onStep: (delta, clickCx) => this.stepViewer(delta, clickCx),
+      onSwap: (clickCx) => {
+        view.compare = [view.compare[1], view.compare[0]];
+        this.refocusViewer();
+        clickCx.notify();
+      },
+      onSingle: (clickCx) => {
+        view.id = view.compare?.[0] ?? view.id;
+        view.compare = null;
+        this.refocusViewer();
+        clickCx.notify();
+      },
+      onClose: () => this.closeViewer(),
+      onKey: (event, keyCx) => {
+        if (view.compare) return;
+        if (event.key === "left") this.stepViewer(-1, keyCx);
+        else if (event.key === "right") this.stepViewer(1, keyCx);
+      },
+    });
+  }
+
+  ensureImages(cx) {
+    if (this.images || this.part === "content" || this.part === "aside" || isDemo() || checking()) return;
+    this.images = startImages(this.part, cx);
+  }
+
+  openImageViewer(props) {
+    try {
+      openOverlay({
+        mod: "herdr-control",
+        kind: "dialog",
+        width: 0.95,
+        height: 0.93,
+        frame: "none",
+        props: { part: "image-viewer", ...props },
+      });
+    } catch {}
   }
 
   prepareDemoLayout() {
@@ -1067,6 +1209,7 @@ export default class HerdrControl extends View {
     const { usageCollapsed, tailnetCompact } = dataModule.sidebarLayout(height);
     const usageRows = dataModule.buildUsageRows(live.collectEntries ?? [], dashboardNow());
     const userHostText = summary.hostname ? maskUser(summary.userLine) : "—";
+    const imageCount = imagesFor(imagesSnapshot().items, live.focusedInfo?.terminal).length;
 
     const items = [
       { id: "overview", label: "Overview", shortLabel: "Overview", icon: "overview", badge: null, tone: "normal" },
@@ -1088,6 +1231,14 @@ export default class HerdrControl extends View {
         tone: summary.publicPorts > 0 ? "danger" : "normal",
       },
       { id: "agents", label: "Agents", shortLabel: "Agent", icon: "agents", badge: summary.agentsCount, tone: "normal" },
+      {
+        id: "images",
+        label: "Images",
+        shortLabel: "Image",
+        icon: "images",
+        badge: imageCount > 0 ? imageCount : null,
+        tone: "normal",
+      },
       {
         id: "approvals",
         label: "Approvals",
@@ -1752,6 +1903,48 @@ export default class HerdrControl extends View {
           narrow,
           embeddedPanel: this.embeddedPanel,
         });
+      case "images":
+        return renderImages({
+          ui: uiModule,
+          palette,
+          snapshot: imagesSnapshot(),
+          now: dashboardNow(),
+          streaming: isStreaming(),
+          focusTerminal: live.focusedInfo?.terminal ?? null,
+          scope: this.imagesScope,
+          onScope: (scope, cx) => {
+            this.imagesScope = scope;
+            this.imagesLimit = PAGE_SIZE;
+            cx.notify();
+          },
+          gridWidth: this.imagesWidth ?? null,
+          onGridWidth: (size, sizeCx) => {
+            const width = Math.round(size.width / this.viewerZoom());
+            if (this.imagesWidth === width) return;
+            this.imagesWidth = width;
+            sizeCx.notify();
+          },
+          limit: this.imagesLimit,
+          onShowMore: (cx) => {
+            this.imagesLimit += PAGE_SIZE;
+            cx.notify();
+          },
+          compare: this.imagesCompare,
+          onToggleCompare: (id, cx) => {
+            this.imagesCompare = toggleCompare(this.imagesCompare, id);
+            cx.notify();
+          },
+          onClearCompare: (cx) => {
+            this.imagesCompare = [];
+            cx.notify();
+          },
+          onOpen: (id) => this.openImageViewer({ id }),
+          onSideBySide: () => {
+            if (this.imagesCompare.length === 2) this.openImageViewer({ compare: this.imagesCompare });
+          },
+          agentsList: live.agentsList,
+          terminalsList: live.terminalsList,
+        });
       case "machines": {
         const selectionKey = live.demo ? DEMO_MACHINE_KEY : MACHINE_KEY;
         const localSelection = live.demo ? this.selectedDemoMachine ?? "build-server" : this.selectedMachine;
@@ -1903,8 +2096,10 @@ export default class HerdrControl extends View {
         .child(`Redirected to: ${this.gotoTarget}`);
     }
 
+    if (this.part === "image-viewer") return this.renderViewer(cx);
     const live = readDashboard();
     if (this.part === "status") return renderStatus(live);
+    this.ensureImages(cx);
     const { spacesList, agentsList, panesList, collectEntries, localEntry } = live;
     if (!live.demo) {
       this.trackBlockedSince(agentsList);
@@ -1960,6 +2155,11 @@ export default class HerdrControl extends View {
         spacesList,
         agentsList,
         focusedInfo: live.focusedInfo,
+        images: imagesSnapshot(),
+        terminalsList: live.terminalsList,
+        now: dashboardNow(),
+        onOpenImage: (id) => this.openImageViewer({ id }),
+        onAllImages: (clickCx) => this.selectScreen("images", clickCx),
         blockedSinceMap: live.blockedSince ?? this.blockedSince,
         confirming: live.demo ? null : this.confirmingApproval,
         sendingAddress: live.demo ? null : this.sendingApproval,

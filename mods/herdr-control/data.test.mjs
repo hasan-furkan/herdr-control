@@ -54,6 +54,7 @@ registerHooks({
           }
           export const div = element, h_flex = element, v_flex = element, svg = element, image = element;
           export const Switch = { new: element };
+          export const Scrollbar = { new: () => element(), vertical: () => element() };
           export const ScrollHandle = { new: () => ({ scroll_to_item() {} }) };
           export const TextView = { markdown: (_id, text) => element().child(text) };
         `,
@@ -86,6 +87,8 @@ registerHooks({
           export const shared = (key) => state.get(key);
           export const setShared = (key, value) => state.set(key, value);
           export const checking = () => false;
+          export const appHome = () => "/app-home";
+          export const watchFolder = () => new Promise(() => {});
           export const exec = (...args) => transport.exec(...args);
           export const hc = (...args) => calls.push(["hc", ...args]);
           export const setAgentOrder = (...args) => calls.push(["setAgentOrder", ...args]);
@@ -158,6 +161,7 @@ let panelNode = null;
 try { panelNode = JSON.parse(readFileSync(new URL("../../layouts/snippets/herdr-control-panel.json", import.meta.url), "utf8")); } catch (error) {
   if (error?.code !== "ENOENT") throw error;
 }
+const demoKey = (n) => `build-server/demo-terminal-1-1/d00000000000000${n}`;
 const panelTest = panelNode ? test : test.skip;
 
 test("demo fixtures survive collector validation and exercise the dashboard view models", () => {
@@ -368,7 +372,7 @@ test("screenshot commands drive the layout, panel and tab in live and demo modes
   const routes = [
     ["goto-overview", "overview"], ["goto-spaces", "spaces"],
     ["goto-machines", "machines"], ["goto-ports", "ports"],
-    ["goto-approvals", "approvals"], ["goto-agents-now", "agents", "now"],
+    ["goto-approvals", "approvals"], ["goto-images", "images"], ["goto-agents-now", "agents", "now"],
     ["goto-agents-usage", "agents", "usage"], ["goto-agents-catalog", "agents", "catalog"],
   ];
 
@@ -474,7 +478,7 @@ test("demo screens and optional mods never read live data or launch a process", 
     dashboard.healthChecks = { claude: { version: "PRIVATE_VERSION" } };
     owner.navTerminalError = "PRIVATE_NAV_ERROR";
     const fragments = [];
-    for (const screen of ["overview", "spaces", "machines", "ports", "agents", "approvals"]) {
+    for (const screen of ["overview", "spaces", "machines", "ports", "agents", "images", "approvals"]) {
       state.set("herdr-control.screen", screen);
       for (const tab of screen === "agents" ? ["now", "usage", "catalog"] : ["now"]) {
         state.set("herdr-control.agentsTab", tab);
@@ -483,6 +487,10 @@ test("demo screens and optional mods never read live data or launch a process", 
         if (screen === "overview") {
           for (const number of [1, 2, 3]) assert.match(content, new RegExp(`Claude Code #${number}`));
           assert.doesNotMatch(content, /^claude$/m);
+        }
+        if (screen === "images") {
+          assert.match(content, /dashboard\.svg/);
+          assert.match(content, /Viewed by the agent/);
         }
         if (screen === "machines") {
           assert.match(content, /postgres:16/);
@@ -531,6 +539,124 @@ test("demo screens and optional mods never read live data or launch a process", 
     state.clear();
     targets.length = 0;
     commandWaiters.length = 0;
+  }
+});
+
+test("the images viewer opens as a dialog overlay and the sidebar badge counts the focused terminal", () => {
+  const cx = { spawn() {}, notify() {}, timer: { every() {} }, focus_handle: () => ({ focus() {} }) };
+  setDemo(true);
+  try {
+    calls.length = 0;
+    const content = new HerdrControl();
+    content.init({ part: "content" }, cx);
+    content.openImageViewer({ id: demoKey(1) });
+    assert.deepEqual(calls.at(-1), ["openOverlay", {
+      mod: "herdr-control", kind: "dialog", width: 0.95, height: 0.93, frame: "none",
+      props: { part: "image-viewer", id: demoKey(1) },
+    }]);
+
+    const nav = new HerdrControl();
+    nav.init({ part: "nav" }, cx);
+    nav.height = 900;
+    assert.match(renderedText(nav.render(cx)), /^4$/m, "four images belong to the focused demo terminal");
+
+    const viewer = new HerdrControl();
+    viewer.init({ part: "image-viewer", id: demoKey(1), overlay: "ov1" }, cx);
+    viewer.viewer.area = { w: 900, h: 600 };
+    const text = renderedText(viewer.render(cx));
+    assert.match(text, /terminal-output\.svg/);
+    assert.match(text, /1 of 4/);
+    viewer.closeViewer();
+    assert.deepEqual(calls.at(-1), ["closeOverlay", "ov1"]);
+    viewer.stepViewer(1, cx);
+    assert.equal(viewer.viewer.id, demoKey(2));
+    const side = new HerdrControl();
+    side.init({ part: "image-viewer", compare: [demoKey(2), demoKey(4)] }, cx);
+    side.viewer.area = { w: 900, h: 600 };
+    assert.match(renderedText(side.render(cx)), /Swap/);
+    const rail = new HerdrControl();
+    rail.init({ part: "aside" }, cx);
+    assert.match(renderedText(rail.render(cx)), /^Images$/m);
+  } finally {
+    setDemo(false);
+    calls.length = 0;
+    state.clear();
+  }
+});
+
+test("every viewer control redraws and changes the viewer state", () => {
+  let notified = 0;
+  const cx = { spawn() {}, notify() { notified += 1; }, timer: { every() {} }, focus_handle: () => ({ focus() {} }) };
+  setDemo(true);
+  try {
+    const viewer = new HerdrControl();
+    viewer.init({ part: "image-viewer", id: demoKey(1), overlay: "ov9" }, cx);
+    viewer.viewer.area = { w: 900, h: 600 };
+    const click = (id) => {
+      const el = renderedElement(viewer.render(cx), id);
+      assert.ok(el?.actions?.on_click, id + " is clickable");
+      notified = 0;
+      el.actions.on_click({}, cx);
+      assert.ok(notified > 0, id + " redraws");
+    };
+    click("viewer-actual");
+    assert.equal(viewer.viewer.mode, "actual");
+    click("viewer-fit");
+    assert.equal(viewer.viewer.mode, "fit");
+    click("viewer-next");
+    assert.equal(viewer.viewer.id, demoKey(2));
+    click("viewer-prev");
+    assert.equal(viewer.viewer.id, demoKey(1));
+    calls.length = 0;
+    viewer.render(cx);
+    renderedElement(viewer.render(cx), "viewer-close").actions.on_click({}, cx);
+    assert.deepEqual(calls.at(-1), ["closeOverlay", "ov9"]);
+
+    const pair = new HerdrControl();
+    pair.init({ part: "image-viewer", compare: [demoKey(2), demoKey(4)] }, cx);
+    pair.viewer.area = { w: 900, h: 600 };
+    notified = 0;
+    renderedElement(pair.render(cx), "viewer-swap").actions.on_click({}, cx);
+    assert.deepEqual(pair.viewer.compare, [demoKey(4), demoKey(2)]);
+    renderedElement(pair.render(cx), "viewer-single").actions.on_click({}, cx);
+    assert.equal(pair.viewer.compare, null);
+    assert.equal(pair.viewer.id, demoKey(4));
+    assert.ok(notified >= 2);
+  } finally {
+    setDemo(false);
+    calls.length = 0;
+    state.clear();
+  }
+});
+
+test("the Images button of the tab bar needs an aside block and toggles it", () => {
+  const withAside = JSON.parse(JSON.stringify(controlLayout));
+  const find = (node, id) => node?.id === id ? node : (node?.children ?? []).map((c) => find(c, id)).find(Boolean) ?? null;
+  const aside = find(withAside, "aside");
+  assert.equal(aside.content.mod, "herdr-control");
+  assert.equal(aside.content.props.part, "aside");
+  try {
+    state.set("layout", "herdr-control");
+    state.set("test.layout", withAside);
+    const tabs = new Tabs();
+    tabs.init();
+    const button = renderedElement(tabs.render(), "panel-images");
+    assert.ok(button, "drawn when the layout has the rail");
+    calls.length = 0;
+    button.actions.on_click({}, {});
+    assert.deepEqual(calls.at(-1), ["layout.show", { id: "aside" }]);
+    aside.hidden = false;
+    state.set("herdr-control.view", "terminal");
+    renderedElement(tabs.render(), "panel-images").actions.on_click({}, {});
+    assert.deepEqual(calls.at(-1), ["layout.hide", { id: "aside" }]);
+    state.set("test.layout", { ...withAside, children: [] });
+    assert.equal(renderedElement(tabs.render(), "panel-images"), null);
+    state.set("test.layout", withAside);
+    state.set("herdr-control.demo", true);
+    assert.equal(renderedElement(tabs.render(), "panel-images"), null, "demo mode draws no panel buttons");
+  } finally {
+    state.clear();
+    calls.length = 0;
   }
 });
 
