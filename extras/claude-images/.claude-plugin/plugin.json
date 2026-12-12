@@ -1,0 +1,6 @@
+{
+  "name": "herdr-images",
+  "version": "1.1.0",
+  "description": "Tells Herdr Control which images Claude Code viewed or was sent pasted",
+  "author": { "name": "Herdr Control contributors" }
+}

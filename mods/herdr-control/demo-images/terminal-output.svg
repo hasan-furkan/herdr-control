@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="900" viewBox="0 0 1400 900">
+  <rect width="1400" height="900" fill="#0d1117"/>
+  <g font-family="monospace" font-size="34">
+    <text x="48" y="90" fill="#3ecf8e">$ npm test</text>
+    <text x="48" y="150" fill="#8b949e">  PASS  src/cache.test.js</text>
+    <text x="48" y="200" fill="#8b949e">  PASS  src/router.test.js</text>
+    <text x="48" y="250" fill="#f25f4c">  FAIL  src/session.test.js</text>
+    <text x="48" y="320" fill="#c9d1d9">    expected 3 received 2</text>
+    <text x="48" y="400" fill="#8b949e">  Tests: 1 failed, 24 passed</text>
+    <text x="48" y="450" fill="#8b949e">  Time:  4.2 s</text>
+    <text x="48" y="540" fill="#3ecf8e">$ </text>
+  </g>
+  <rect x="90" y="510" width="20" height="40" fill="#c9d1d9"/>
+</svg>

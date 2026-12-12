@@ -4,6 +4,8 @@ export const DEMO_KEY = "herdr-control.demo";
 export const DEMO_TABS_KEY = "herdr-control.demoTabs";
 export const TOGGLE_DEMO_COMMAND = "toggle-demo";
 export const DEMO_DECISIONS = { approved: 3, rejected: 1 };
+// Synthetic pictures shipped with the mod; demo items name them through `base`.
+export const DEMO_IMAGE_DIR = "mods/herdr-control/demo-images";
 
 const MIN = 60000;
 const GB = 10 ** 9;
@@ -182,8 +184,28 @@ function createDemoData(now) {
     return { machine, result, at: time(1), error: null };
   });
 
+  // Two pasted and three viewed pictures; one is portrait, the rest landscape or square.
+  const demoImage = (id, kind, terminal, minutesAgo, file, w, h, bytes) => ({
+    id, kind, terminal, at: time(minutesAgo), name: file, path: "/demo/screens/" + file, w, h, bytes,
+    thumb: file, view: file, full: file, base: DEMO_IMAGE_DIR,
+  });
+  const focusTerminal = terminalsList[0].address;
+  const otherTerminal = terminalsList[2].address;
+  const images = {
+    schema: 1,
+    error: null,
+    items: [
+      demoImage("d000000000000001", "viewed", focusTerminal, 4, "terminal-output.svg", 1400, 900, 182000),
+      demoImage("d000000000000002", "pasted", focusTerminal, 18, "dashboard.svg", 1600, 900, 412000),
+      demoImage("d000000000000003", "viewed", otherTerminal, 35, "architecture.svg", 1000, 1000, 96000),
+      demoImage("d000000000000004", "pasted", focusTerminal, 52, "login-form.svg", 900, 1400, 238000),
+      demoImage("d000000000000005", "viewed", focusTerminal, 95, "latency-chart.svg", 1200, 800, 154000),
+    ],
+  };
+
   return {
     demo: true,
+    images,
     machinesList: hosts.map(({ name, cpu }, i) => ({ name: i === 0 ? null : name, layout: cpu === undefined ? "unavailable" : "ready" })),
     spacesList, agentsList, terminalsList, panesList,
     collectEntries, localEntry: collectEntries[0],

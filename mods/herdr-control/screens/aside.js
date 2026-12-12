@@ -7,6 +7,10 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { renderApprovalItem } from "./approvals.js";
 import { collectSpacePorts, formatDurationMs, machineFromAddress } from "./spaces.js";
+import { HIDDEN_LINE, displayName, imageKey, imagesFor, isRemoteTerminal, sizeLabel, timeLabel } from "../images.js";
+import { KIND_LABELS, pictureBox } from "./images.js";
+
+const RAIL_IMAGES = 6;
 
 function railCardHead({ ui, palette, icon, tone = "normal", title, chipLabel = null }) {
   const { PALETTE, SIZES, RADII } = palette;
@@ -350,6 +354,95 @@ function renderAgentsCard({ ui, palette, jump, maskHost, activeSpace, spaceAgent
   });
 }
 
+function renderImagesCard({ ui, palette, images, terminal, now, streaming, onOpenImage, onAllImages }) {
+  const { PALETTE, SIZES, RADII, monoFont } = palette;
+  const mine = imagesFor(images?.items, terminal);
+  const shown = mine.slice(0, RAIL_IMAGES);
+  const remote = Boolean(terminal) && isRemoteTerminal(terminal) && mine.length === 0;
+
+  const thumb = (item) =>
+    v_flex()
+      .id(`aside-image-${imageKey(item)}`)
+      .flex_1()
+      .min_w(0)
+      .gap(3)
+      .when(!streaming, (el) => el
+        .cursor_pointer()
+        .role("button")
+        .accessibility_label("Open image")
+        .on_click((_e, cx) => onOpenImage(imageKey(item), cx)))
+      .tooltip(streaming ? "Image" : `${displayName(item)} · ${timeLabel(item.at, now)} · ${sizeLabel(item.w, item.h)}`)
+      .child(pictureBox({ ui, palette, item, w: null, h: 80, streaming }))
+      .child(
+        div().w_full().truncate().text_size(SIZES.xs).text_color(PALETTE.muted)
+          .child(`${KIND_LABELS[item.kind]} · ${timeLabel(item.at, now)}`),
+      );
+
+  // Two equal columns that fill the card.
+  const rows = [];
+  for (let i = 0; i < shown.length; i += 2) {
+    const pair = shown.slice(i, i + 2);
+    rows.push(h_flex().w_full().gap(8).items_start().children([
+      ...pair.map(thumb),
+      ...(pair.length === 1 ? [div().flex_1().min_w(0)] : []),
+    ]));
+  }
+
+  const body = streaming
+    ? railEmpty({ ui, palette, icon: "images", title: HIDDEN_LINE, description: `${mine.length} in this terminal` })
+    : shown.length === 0
+      ? railEmpty({
+          ui,
+          palette,
+          icon: "images",
+          title: "No images in this terminal",
+          description: remote
+            ? "This terminal runs on another machine. Only images on this computer are shown."
+            : terminal
+              ? "Paste an image into this terminal, or let an agent view one."
+              : "No terminal is focused.",
+        })
+      : v_flex().w_full().gap(8).children(rows);
+
+  return ui.card({
+    id: "aside-images-card",
+    padding: 12,
+    gap: 10,
+    children: [
+      h_flex()
+        .w_full()
+        .items_center()
+        .gap(7)
+        .child(
+          h_flex().size(24).flex_none().rounded(RADII.chip).bg(PALETTE.raised).border(1).border_color(PALETTE.lineStrong)
+            .items_center().justify_center().child(ui.iconOf("images", 13, PALETTE.text)),
+        )
+        .child(
+          div().flex_1().min_w(0).truncate().text_size(SIZES.md).font_bold().text_color(PALETTE.text)
+            .child("Images"),
+        )
+        .when(mine.length > 0, (el) =>
+          el.child(ui.chip({ label: String(mine.length), mono: true, color: PALETTE.mono, bg: PALETTE.rowBg, h: 22, px: 8 })))
+        .child(
+          div()
+            .id("aside-images-all")
+            .flex_none()
+            .px(6)
+            .py(3)
+            .rounded(RADII.chip)
+            .text_size(SIZES.xs)
+            .font_semibold()
+            .text_color(PALETTE.muted)
+            .cursor_pointer()
+            .hover((state) => state.text_color(PALETTE.text).bg(PALETTE.raised))
+            .on_click((_e, cx) => onAllImages(cx))
+            .child("all →"),
+        ),
+      body,
+    ],
+  });
+}
+
 function renderPortsCard({ ui, palette, maskHost, portsInfo }) {
   const { PALETTE, SIZES, RADII, monoFont } = palette;
   const { known, ports } = portsInfo;
@@ -601,6 +694,10 @@ export function renderAside({
   spacesList,
   agentsList,
   focusedInfo,
+  images = null,
+  now = new Date(),
+  onOpenImage = () => {},
+  onAllImages = () => {},
   blockedSinceMap,
   confirming,
   sendingAddress,
@@ -667,6 +764,18 @@ export function renderAside({
     .p(6)
     .gap(10)
     .child(renderSpaceHeader({ ui, palette, maskPath, activeSpace, streaming }))
+    .child(
+      renderImagesCard({
+        ui,
+        palette,
+        images,
+        terminal: focusedInfo?.terminal ?? null,
+        now,
+        streaming,
+        onOpenImage,
+        onAllImages,
+      }),
+    )
     .child(
       renderAgentsCard({
         ui,

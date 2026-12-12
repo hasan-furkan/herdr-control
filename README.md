@@ -47,9 +47,41 @@ See [RECIPE.md](RECIPE.md) for install, update, and uninstall steps.
 - **Agents · Now** shows agent status, provider quotas, unused tools, and a 14-day activity heatmap.
 - **Agents · Usage and Cost** shows daily tokens, model and provider breakdowns, project usage, and estimated API costs.
 - **Agents · Catalog** shows configured agents, detected installations, and optional version checks.
+- **Images** shows pictures pasted into terminals and pictures Claude Code viewed, with a viewer and a side-by-side compare. See [Images](#images).
 - **Approvals** lets you inspect blocked agents. Claude Code approvals can be approved or rejected after an inline confirmation.
 - **Sidebar Usage** shows available quota windows and today's tokens. The layout also offers a terminal side panel with the active space's agents, ports, and approvals.
 - **Tools and Phrasebook** provide shortcuts to Herdr settings and the command palette, plus a read-only view of a Markdown phrasebook.
+
+## Images
+
+The Images screen and the rail card collect pictures per terminal, so you can find a screenshot again without leaving Herdr.
+
+- **Images pasted with Herdr** appear without setup. Herdr stores each image it pastes into a terminal, and the mod picks it up.
+- **Images pasted straight into Claude Code** need one install step, the optional plugin `herdr-images`, because Claude Code reads the clipboard itself and Herdr never sees the file. The same plugin records **images Claude Code reads**. Claude sessions started before the install need a restart.
+
+```sh
+claude plugin marketplace add /path/to/herdr-control/extras/claude-images
+claude plugin install herdr-images@herdr-control-images --scope user
+```
+
+After a successful `Read` of an image file, the plugin writes one small JSON file with the time, the terminal, and the path to `image-events` in the collector cache folder. When you send a prompt with a pasted image, it also saves a copy of the picture there (`claude-paste-*`) and one event for it, so the image shows when the prompt is sent, not at the moment of pasting. The scanner imports the copy and removes it again; images Herdr pasted itself are skipped, so nothing shows twice. The plugin waits at most 1.5 s for the picture, makes no network call, starts no process, never fails a prompt or tool, and writes nothing outside that folder. See [RECIPE.md](RECIPE.md#claude-code-images-plugin-optional) for update and removal.
+
+In the terminal view, the rail's **Images** card and the tab bar's **Images** button show the focused terminal's pictures. **all →** and the sidebar item open the Images screen. Click a picture to open the viewer: **Fit**, **100%**, the left and right arrow keys, and Esc or **Close**. Choose **Compare** on two pictures and open **Side by side** to see them at the same height.
+
+Only images on this computer are shown. A terminal that runs on another machine has none.
+
+Copies are kept in `<app home>/data/herdr-control/images`: at most 40 per terminal and 200 in total, within 512 MiB, oldest removed first. Images over 64 MiB or 100 megapixels, or with an edge over 16384 px, are skipped. These are copies of pictures that can be private. The folder can be deleted at any time; images still in Herdr's paste folder are imported again on the next scan. Streaming mode hides the pictures, names, and paths.
+
+Herdr's paste folder, by platform:
+
+| Platform | Paste folder |
+| --- | --- |
+| Windows | `%LOCALAPPDATA%\herdr-core\<session>\files\<terminal>` |
+| Linux and macOS | `${XDG_STATE_HOME:-~/.local/state}/herdr-core/<session>/files/<terminal>` |
+
+`<session>` is `HC_SESSION`, default `default`. The panel was tested on Windows. The Linux state folder was confirmed, but the panel was not run there. macOS is not tested.
+
+Thumbnails are made with Windows' built-in image library, `sips` on macOS, and ImageMagick or Pillow on Linux when available. Without a working tool the original is shown. On Windows, `webp` images show the original.
 
 ## Requirements
 
@@ -179,6 +211,8 @@ The collector reads these agent sources on the machine running the full collecti
 
 Agent logs, databases, and quota snapshots are read-only inputs. The collector keeps its own caches in `%LOCALAPPDATA%\herdr-control\` on Windows and `~/.cache/herdr-control/` on macOS and Linux. Herdr supplies live spaces, terminals, agents, and machine state. The dashboard also reads host metrics, listening ports, and available Tailscale, Docker, and network data.
 
+Pasted images and the image-event files and picture copies from the optional plugin are read from Herdr's paste folder and the collector cache folder; see [Images](#images).
+
 Agent usage and quota files stay on the machine, and the mod has no telemetry upload service. With `OPENCODE_GO_API_KEY` or a Go key from OpenCode's local store, the collector makes an HTTPS quota request to opencode.ai; the key is read locally, sent only to that host, and is not written to caches, logs, errors, notes, or output. Herdr runs the collector on ready peer machines with `--remote` and receives only system, ports, network, and Docker data, plus collection timestamps and diagnostics. This profile skips agent usage and quota collection, including the OpenCode Go request. Tailscale peer pings, optional `agy` and `claude` CLI calls, and the OpenCode quota request can generate outbound traffic.
 
 ## Streaming mode
@@ -205,6 +239,7 @@ From the project root, run the JavaScript tests and check each mod against Herdr
 
 ```sh
 node --test mods/herdr-control/data.test.mjs
+node --test mods/herdr-control/images.test.mjs
 herdr-app check mods/herdr-control
 herdr-app check mods/herdr-control-tabs
 herdr-app check mods/herdr-control-tools
@@ -215,6 +250,13 @@ Run the Python tests from `mods/herdr-control/collector`.
 
 ```sh
 python -m unittest
+```
+
+Run the image scanner tests from the project root, and test the optional plugin.
+
+```sh
+python -m unittest discover -s mods/herdr-control/images
+claude plugin test extras/claude-images
 ```
 
 After changing the collector, regenerate `mods/herdr-control/collector/packed.js` from the project root.

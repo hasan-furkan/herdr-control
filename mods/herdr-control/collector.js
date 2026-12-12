@@ -13,7 +13,7 @@ const COLLECT_SCHEMA = 1;
 const COLLECT_INTERVAL_MS = 60000;
 const COLLECT_TIMEOUT_MS = 50000;
 
-const PYTHON_CANDIDATES = [
+export const PYTHON_CANDIDATES = [
   { id: "python3", cmd: "python3", prefix: [] },
   { id: "py-3", cmd: "py", prefix: ["-3"] },
   { id: "python", cmd: "python", prefix: [] },

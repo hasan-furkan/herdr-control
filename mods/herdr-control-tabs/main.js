@@ -175,6 +175,20 @@ export default class Tabs extends View {
           else { run("layout.select", { stack: "panel-body", child: id }); run("layout.show", { id: "panel" }); }
         }).child(svg(icon).size(14)).child(label);
     };
+    // The Herdr Control image rail: shown next to the terminal on demand.
+    const aside = find(root, "aside");
+    const hasAside = aside?.content?.mod === "herdr-control" && aside?.content?.props?.part === "aside";
+    const imagesButton = () => {
+      const on = !aside.hidden && shared("herdr-control.view") === "terminal";
+      return h_flex().id("panel-images").h(26).px(8).gap(5).flex_none().items_center().rounded(6)
+        .text_size(12).bg(on ? t.selected : t.chrome).text_color(on ? t.foreground : t.muted)
+        .hover(s => s.bg(t.hover)).on_mouse_down("left", stop)
+        .on_click(() => {
+          if (shared("herdr-control.demo") === true) return;
+          toTerminal();
+          run(on ? "layout.hide" : "layout.show", { id: "aside" });
+        }).child(svg("mods/herdr-control/icons/images.svg").size(14)).child("Images");
+    };
     return h_flex().size_full().min_w(0).px(10).pl(lightsPadding).gap(3).items_center().bg(t.chrome).border_b(1).border_color(t.border)
       .on_mouse_up("left", () => { this.pressed = null; })
       .on_scroll_wheel(e => this.wheel(e))
@@ -188,6 +202,7 @@ export default class Tabs extends View {
         toTerminal();
         openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 });
       }))
+      .when(hasAside, el => el.child(imagesButton()))
       .when(enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg")))
       .when(enabled.includes("changes"), el => el.child(panelButton("changes", "Changes", "mods/changes/changes.svg")))
       .when(w?.buttons, el => el.child(button("minimize", w.platform === "windows" ? svg("mods/herdr-control-tabs/win-min.svg").size(16) : "−", () => run("window.minimize")))
