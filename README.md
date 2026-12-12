@@ -57,12 +57,14 @@ See [RECIPE.md](RECIPE.md) for install, update, and uninstall steps.
 The Images screen and the rail card collect pictures per terminal, so you can find a screenshot again without leaving Herdr.
 
 - **Images pasted with Herdr** appear without setup. Herdr stores each image it pastes into a terminal, and the mod picks it up.
-- **Images pasted straight into Claude Code** need one install step, the optional plugin `herdr-images`, because Claude Code reads the clipboard itself and Herdr never sees the file. The same plugin records **images Claude Code reads**. Claude sessions started before the install need a restart.
+- **Images pasted straight into Claude Code** need one install step, the optional plugin `herdr-images`, because Claude Code reads the clipboard itself and Herdr never sees the file. The same plugin records **images Claude Code reads**.
 
 ```sh
 claude plugin marketplace add /path/to/herdr-control/extras/claude-images
 claude plugin install herdr-images@herdr-control-images --scope user
 ```
+
+In Claude Code sessions that are already open, run `/reload-plugins` once; new sessions need nothing.
 
 After a successful `Read` of an image file, the plugin writes one small JSON file with the time, the terminal, and the path to `image-events` in the collector cache folder. When you send a prompt with a pasted image, it also saves a copy of the picture there (`claude-paste-*`) and one event for it, so the image shows when the prompt is sent, not at the moment of pasting. The scanner imports the copy and removes it again; images Herdr pasted itself are skipped, so nothing shows twice. The plugin waits at most 1.5 s for the picture, makes no network call, starts no process, never fails a prompt or tool, and writes nothing outside that folder. See [RECIPE.md](RECIPE.md#claude-code-images-plugin-optional) for update and removal.
 

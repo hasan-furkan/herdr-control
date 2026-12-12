@@ -7,7 +7,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { renderApprovalItem } from "./approvals.js";
 import { collectSpacePorts, formatDurationMs, machineFromAddress } from "./spaces.js";
-import { HIDDEN_LINE, displayName, imageKey, imagesFor, isRemoteTerminal, sizeLabel, timeLabel } from "../images.js";
+import { HIDDEN_LINE, displayName, imageKey, imagesFor, isRemoteTerminal, pluginHint, sizeLabel, timeLabel } from "../images.js";
 import { KIND_LABELS, pictureBox } from "./images.js";
 
 const RAIL_IMAGES = 6;
@@ -354,7 +354,7 @@ function renderAgentsCard({ ui, palette, jump, maskHost, activeSpace, spaceAgent
   });
 }
 
-function renderImagesCard({ ui, palette, images, terminal, now, streaming, onOpenImage, onAllImages }) {
+function renderImagesCard({ ui, palette, images, terminal, now, streaming, onOpenImage, onAllImages, agentsList = [], terminalsList = [] }) {
   const { PALETTE, SIZES, RADII, monoFont } = palette;
   const mine = imagesFor(images?.items, terminal);
   const shown = mine.slice(0, RAIL_IMAGES);
@@ -388,6 +388,11 @@ function renderImagesCard({ ui, palette, images, terminal, now, streaming, onOpe
     ]));
   }
 
+  const hint = pluginHint({ terminal, items: images?.items, agentsList, terminalsList, streaming });
+  const hintLine = hint
+    ? div().id("aside-images-hint").w_full().max_h(36).overflow_hidden().text_size(SIZES.xs).text_color(PALETTE.muted).child(hint)
+    : null;
+
   const body = streaming
     ? railEmpty({ ui, palette, icon: "images", title: HIDDEN_LINE, description: `${mine.length} in this terminal` })
     : shown.length === 0
@@ -403,6 +408,7 @@ function renderImagesCard({ ui, palette, images, terminal, now, streaming, onOpe
               : "No terminal is focused.",
         })
       : v_flex().w_full().gap(8).children(rows);
+  const bodyWithHint = hintLine ? v_flex().w_full().gap(8).child(body).child(hintLine) : body;
 
   return ui.card({
     id: "aside-images-card",
@@ -438,7 +444,7 @@ function renderImagesCard({ ui, palette, images, terminal, now, streaming, onOpe
             .on_click((_e, cx) => onAllImages(cx))
             .child("all →"),
         ),
-      body,
+      bodyWithHint,
     ],
   });
 }
@@ -695,6 +701,7 @@ export function renderAside({
   agentsList,
   focusedInfo,
   images = null,
+  terminalsList = [],
   now = new Date(),
   onOpenImage = () => {},
   onAllImages = () => {},
@@ -774,6 +781,8 @@ export function renderAside({
         streaming,
         onOpenImage,
         onAllImages,
+        agentsList,
+        terminalsList,
       }),
     )
     .child(

@@ -2156,6 +2156,7 @@ export default class HerdrControl extends View {
         agentsList,
         focusedInfo: live.focusedInfo,
         images: imagesSnapshot(),
+        terminalsList: live.terminalsList,
         now: dashboardNow(),
         onOpenImage: (id) => this.openImageViewer({ id }),
         onAllImages: (clickCx) => this.selectScreen("images", clickCx),

@@ -16,6 +16,7 @@ export const MAX_IMAGES = 200;
 export const PAGE_SIZE = 60;
 export const LIVE_IMAGE_DIR = "data/herdr-control/images";
 export const HIDDEN_LINE = "Images are hidden in streaming mode";
+export const PLUGIN_HINT = "Pasted image missing? Install herdr-images (see README), then /reload-plugins.";
 
 const SCAN_SCRIPT = "mods/herdr-control/images/scan.py";
 const SCAN_TIMEOUT_MS = 30000;
@@ -227,6 +228,29 @@ export function terminalLabel(address, { agentsList = [], terminalsList = [] } =
   const term = (terminalsList ?? []).find((entry) => entry && entry.address === address);
   if (term) return [term.program?.name || "Terminal", term.name || term.title].filter(Boolean).join(" · ");
   return "closed terminal";
+}
+
+const isClaudeProgram = (entry) => {
+  const key = String(entry?.program?.key ?? "").toLowerCase();
+  const name = String(entry?.program?.name ?? "").toLowerCase();
+  return key === "claude" || name === "claude" || name === "claude code";
+};
+
+/** True for a path inside the plugin's `image-events` folder (either separator). */
+const inEventFolder = (path) => typeof path === "string" && /(^|[\\/])image-events[\\/]/.test(path);
+
+/**
+ * The one-line hint about the Claude Code plugin, or null. Shown for a focused local terminal that runs Claude Code
+ * and has no picture the plugin reported yet (a `viewed` item, or a pasted copy from `image-events`; Herdr's own
+ * pastes do not count). Never shown in streaming mode.
+ */
+export function pluginHint({ terminal, items, agentsList, terminalsList, streaming } = {}) {
+  if (streaming || !terminal || isRemoteTerminal(terminal)) return null;
+  const runsClaude = [...(agentsList ?? []), ...(terminalsList ?? [])]
+    .some((entry) => entry && entry.address === terminal && isClaudeProgram(entry));
+  if (!runsClaude) return null;
+  const reported = imagesFor(items, terminal).some((item) => item.kind === "viewed" || inEventFolder(item.path));
+  return reported ? null : PLUGIN_HINT;
 }
 
 // ---------------------------------------------------------------------------

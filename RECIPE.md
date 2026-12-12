@@ -72,7 +72,7 @@ claude plugin marketplace add /path/to/herdr-control/extras/claude-limits
 claude plugin install herdr-usage-limits@herdr-control-local --scope user
 ```
 
-Use the actual absolute path to this checkout. On update, refresh the local marketplace and plugin:
+Use the actual absolute path to this checkout. After installing or updating the plugin, tell the user to run `/reload-plugins` in each open Claude Code session; new sessions need nothing. On update, refresh the local marketplace and plugin:
 
 ```sh
 claude plugin marketplace update herdr-control-local
@@ -92,7 +92,7 @@ Plugin enablement is managed by Claude Code's plugin system. The install does no
 
 Images pasted with Herdr appear in the Images screen without this plugin. The plugin adds the images pasted straight into Claude Code (it reads the clipboard itself) and the images Claude Code reads. It is opt-in: ask the user before installing it, and skip it silently when `claude` is absent. The mod files for the Images screen (`images.js`, `images/scan.py`, `screens/images.js`, `screens/image-viewer.js`, and the icon and demo images) come with the `herdr-control` mod folder, so an update of that folder updates them.
 
-After a successful `Read` of an image file, the plugin writes one small JSON file with the time, terminal, and path to `image-events` in the collector cache folder (`%LOCALAPPDATA%\herdr-control` on Windows, `~/.cache/herdr-control` elsewhere). It makes no network call, starts no process, never delays the tool, and writes only to `image-events` in the collector cache folder. For an image pasted into Claude Code it also saves a copy of the picture (`claude-paste-*`) and an event there when the prompt is sent (waiting at most 1.5 s for the picture; Herdr's own pastes are skipped to avoid doubles); the scanner imports the copy and removes it. Install it at user scope; new Claude sessions pick it up, and sessions started before the install need a restart:
+After a successful `Read` of an image file, the plugin writes one small JSON file with the time, terminal, and path to `image-events` in the collector cache folder (`%LOCALAPPDATA%\herdr-control` on Windows, `~/.cache/herdr-control` elsewhere). It makes no network call, starts no process, never delays the tool, and writes only to `image-events` in the collector cache folder. For an image pasted into Claude Code it also saves a copy of the picture (`claude-paste-*`) and an event there when the prompt is sent (waiting at most 1.5 s for the picture; Herdr's own pastes are skipped to avoid doubles); the scanner imports the copy and removes it. Install it at user scope; new Claude sessions pick it up, and sessions that are already open need `/reload-plugins` once:
 
 ```sh
 claude plugin marketplace add /path/to/herdr-control/extras/claude-images

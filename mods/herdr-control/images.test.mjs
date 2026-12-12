@@ -62,6 +62,8 @@ registerHooks({
           export const appHome = () => "/app-home";
           export const layout = () => state.get("test.layout") ?? {};
           export const run = () => null;
+          export const hc = () => null;
+          export const openOverlay = () => null;
           export const exec = (...args) => { control.execCalls.push(args); return control.exec(...args); };
           export const watchFolder = (dir) => new Promise((resolve, reject) => control.watchers.push({ dir, resolve, reject }));
         `,
@@ -78,6 +80,7 @@ const { setDemo, isDemo } = await import("./demo-mode.js");
 const { getDemoData, DEMO_IMAGE_DIR } = await import("./demo.js");
 const { renderImages } = await import("./screens/images.js");
 const { renderImageViewer } = await import("./screens/image-viewer.js");
+const { renderAside } = await import("./screens/aside.js");
 const palette = await import("./palette.js");
 const ui = await import("./ui.js");
 const { STREAM_KEY } = await import("./mask.js");
@@ -85,7 +88,7 @@ const { STREAM_KEY } = await import("./mask.js");
 const {
   IMAGES_KEY, MAX_IMAGES, validateScan, validateImageItem, imagesFor, splitByKind, groupByTerminal, timeLabel,
   sizeLabel, imagePath, toggleCompare, compareItems, sectionLimits, fitBox, sideBySide, pickFile, stepImage,
-  terminalLabel, startImages, imagesSnapshot, isRemoteTerminal,
+  terminalLabel, startImages, imagesSnapshot, isRemoteTerminal, pluginHint, PLUGIN_HINT,
 } = images;
 
 const hex = (n) => n.toString(16).padStart(16, "0");
@@ -693,4 +696,66 @@ test("a throwing spawn does not leave the source stuck", async () => {
   for (let i = 0; i < 4; i += 1) await tick();
   assert.equal(control.execCalls.length, 1);
   reset();
+});
+
+const hintArgs = (over = {}) => ({
+  terminal: "t1",
+  items: [rawItem(1, { terminal: "t1", name: "herdr-paste-1.png", path: "/state/files/t1/herdr-paste-1.png" })],
+  agentsList: [{ address: "t1", program: { key: "claude", name: "Claude Code" } }],
+  terminalsList: [],
+  streaming: false,
+  ...over,
+});
+
+test("plugin hint: shown for a Claude terminal with only Herdr pastes", () => {
+  assert.equal(pluginHint(hintArgs()), PLUGIN_HINT);
+  assert.equal(pluginHint(hintArgs({ items: [] })), PLUGIN_HINT);
+  assert.equal(pluginHint(hintArgs({ agentsList: [], terminalsList: [{ address: "t1", program: { name: "CLAUDE" } }] })), PLUGIN_HINT);
+  assert.match(PLUGIN_HINT, /\/reload-plugins/);
+});
+
+test("plugin hint: hidden after a picture the plugin reported", () => {
+  const viewed = rawItem(2, { terminal: "t1", kind: "viewed", path: "/x/a.png" });
+  assert.equal(pluginHint(hintArgs({ items: [viewed] })), null);
+  for (const path of ["/cache/herdr-control/image-events/claude-paste-1-abcd1234.png", "C:\\Cache\\herdr-control\\image-events\\claude-paste-1-abcd1234.png"]) {
+    assert.equal(pluginHint(hintArgs({ items: [rawItem(3, { terminal: "t1", kind: "pasted", path })] })), null);
+  }
+  // A picture of another terminal does not count.
+  assert.equal(pluginHint(hintArgs({ items: [rawItem(4, { terminal: "t2", kind: "viewed" })] })), PLUGIN_HINT);
+});
+
+test("plugin hint: hidden for other programs, remote terminals, streaming and no focus", () => {
+  assert.equal(pluginHint(hintArgs({ agentsList: [{ address: "t1", program: { key: "codex", name: "Codex" } }] })), null);
+  assert.equal(pluginHint(hintArgs({ agentsList: [], terminalsList: [] })), null);
+  assert.equal(pluginHint(hintArgs({ terminal: "laptop/t1", agentsList: [{ address: "laptop/t1", program: { key: "claude" } }] })), null);
+  assert.equal(pluginHint(hintArgs({ streaming: true })), null);
+  assert.equal(pluginHint(hintArgs({ terminal: null })), null);
+  assert.equal(pluginHint(), null);
+});
+
+test("the screen and the rail show the plugin hint only while it applies", () => {
+  const demo = getDemoData();
+  const claude = "t-claude";
+  const lists = { agentsList: [{ address: claude, program: { key: "claude", name: "Claude Code" } }], terminalsList: [] };
+  const only = (item) => ({ items: [item], error: null });
+  const herdrPaste = rawItem(5, { terminal: claude, name: "herdr-paste-5.png" });
+  const reported = rawItem(6, { terminal: claude, kind: "viewed" });
+  const screen = (snapshot, over = {}) => renderImages(demoProps({ snapshot, focusTerminal: claude, ...lists, ...over }));
+  const rail = (snapshot, over = {}) => renderAside({
+    ui, palette, jump() {}, maskHost: (x) => x, maskPath: (x) => x, streaming: false, collectEntries: [], localEntry: null,
+    spacesList: demo.spacesList, agentsList: lists.agentsList, terminalsList: lists.terminalsList,
+    focusedInfo: { terminal: claude }, images: snapshot, ...over,
+  });
+  const has = (element, id) => collect(element, (el) => el.elementId === id).length;
+
+  assert.equal(has(screen(only(herdrPaste)), "images-plugin-hint"), 1);
+  assert.match(renderedText(screen(only(herdrPaste))), /then \/reload-plugins\./);
+  assert.equal(has(screen(only(reported)), "images-plugin-hint"), 0);
+  assert.equal(has(screen(only(herdrPaste), { streaming: true }), "images-plugin-hint"), 0);
+
+  assert.equal(has(rail(only(herdrPaste)), "aside-images-hint"), 1);
+  assert.equal(has(rail(only(reported)), "aside-images-hint"), 0);
+  assert.equal(has(rail(only(herdrPaste), { streaming: true }), "aside-images-hint"), 0);
+  assert.equal(has(rail({ items: [], error: null }), "aside-images-hint"), 1);
+  assert.equal(has(rail(only(herdrPaste), { focusedInfo: { terminal: null } }), "aside-images-hint"), 0);
 });

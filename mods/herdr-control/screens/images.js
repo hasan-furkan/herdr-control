@@ -14,6 +14,7 @@ import {
   imagePath,
   imagesFor,
   isRemoteTerminal,
+  pluginHint,
   sectionLimits,
   sizeLabel,
   splitByKind,
@@ -293,6 +294,8 @@ export function renderImages({
       text: "This terminal runs on another machine. Only images on this computer are shown.",
     }));
   }
+  const hint = pluginHint({ terminal: focusTerminal, items: all, agentsList, terminalsList, streaming });
+  if (hint) notes.push(infoLine({ palette, id: "images-plugin-hint", text: hint }));
   if (snapshot?.error) {
     notes.push(infoLine({ palette, id: "images-error", tone: "warn", text: "Image list may be out of date", tooltip: maskError(snapshot.error) }));
   }
@@ -341,8 +344,8 @@ export function renderImages({
 
   const newest = shown[0] ?? null;
   const pastedHint = single
-    ? "Paste an image into this terminal and it appears here. Into Claude Code directly, it needs the herdr-images plugin."
-    : "Paste an image into any terminal and it appears here. Into Claude Code directly, it needs the herdr-images plugin.";
+    ? "Paste an image into this terminal and it appears here. Into Claude Code directly, it needs the herdr-images plugin; run /reload-plugins in open Claude sessions after installing."
+    : "Paste an image into any terminal and it appears here. Into Claude Code directly, it needs the herdr-images plugin; run /reload-plugins in open Claude sessions after installing.";
 
   return v_flex()
     .w_full()
@@ -376,7 +379,7 @@ export function renderImages({
       cap: caps.viewed,
       emptyTitle: "No viewed images",
       emptyDescription:
-        "Images an agent opens are recorded by the optional Claude Code plugin herdr-images. See the README to install it.",
+        "Images an agent opens are recorded by the optional Claude Code plugin herdr-images. See the README to install it, then run /reload-plugins in open Claude sessions.",
     }))
     .when(hidden > 0, (el) =>
       el.child(
