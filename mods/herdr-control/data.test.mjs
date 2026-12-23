@@ -54,6 +54,16 @@ registerHooks({
           }
           export const div = element, h_flex = element, v_flex = element, svg = element, image = element;
           export const Switch = { new: element };
+          export const Popover = { new: (id) => {
+            const el = element().id(id);
+            const popover = new Proxy({}, { get: (_target, name) => (...args) => {
+              if (name === "trigger" || name === "content") el.child(args[0]);
+              if (name === "open") el.isOpen = args[0];
+              if (name.startsWith("on_")) el.actions[name] = args.at(-1);
+              return name === "content" ? el : popover;
+            } });
+            return popover;
+          } };
           export const Scrollbar = { new: () => element(), vertical: () => element() };
           export const ScrollHandle = { new: () => ({ scroll_to_item() {} }) };
           export const TextView = { markdown: (_id, text) => element().child(text) };
@@ -137,11 +147,18 @@ const {
   sidebarLayout,
   sidebarListBudget,
   sidebarTerminalPreview,
-  summarizeUsageCard,
+  buildUsageCard,
+  tightestProgram,
+  describeUsage,
+  fitUsageCard,
+  usageCardRoom,
+  sidebarListReserve,
+  createRunGuard,
+  keepNewerLimits,
   tailscaleRoutes,
   validateCollectorResult,
 } = await import("./data.js");
-const { COLLECT_KEY, collectedEntry, startCollector } = await import("./collector.js");
+const { COLLECT_KEY, askingLimits, collectedEntry, refreshLimits, startCollector } = await import("./collector.js");
 const { COLLECTOR_BOOTSTRAP } = await import("./collector/packed.js");
 const { CATALOG, loadCatalog } = await import("./catalog.js");
 const {
@@ -185,7 +202,7 @@ test("demo fixtures survive collector validation and exercise the dashboard view
   assert.equal(summary.liveTerminals, 5);
   const rows = buildUsageRows(demo.collectEntries, now);
   assert.equal(rows.length, 4);
-  assert.equal(rows.find((row) => row.id === "claude").five, 23);
+  assert.equal(rows.find((row) => row.id === "claude").five, 93);
   assert.deepEqual(rows.filter((row) => row.limitNotice).map((row) => row.id), ["opencode"]);
   const demoGo = rows.find((row) => row.id === "opencode").goSpend;
   assert.ok(demoGo.usd > 0);
@@ -308,40 +325,54 @@ test("the demo sidebar reserves space for its bottom cards before fitting termin
     const nav = new HerdrControl();
     nav.init({ part: "nav" }, cx);
 
-    // Header and footer sizes come from the demo screenshots and the collapsed variants.
-    for (const [height, footerHeight, collapsed, listHeight, hidden, scroll] of [
-      [1152, 541, false, 192, 1, false],
-      [824, 255, true, 150, 2, false],
-      [824, 232, undefined, 173, 2, false],
-      [700, 255, true, 26, 5, false],
-      [699, 158, true, 122, 3, false],
-      [650, 158, true, 73, 4, false],
-      [599, 158, true, 22, 5, false],
-      [598, 158, true, 22, 5, true],
-      [1200, 541, false, 240, 0, false],
+    // Header and the lower cards are measured; the Usage card takes the fullest form that leaves the list its reserve.
+    for (const [height, form, listHeight, hidden, scroll] of [
+      [1152, "rows", 328, 0, false],
+      [924, "rows", 100, 3, false],
+      [923, "lines", 222, 0, false],
+      [801, "lines", 100, 3, false],
+      [800, "one", 159, 2, false],
+      [700, "one", 59, 5, false],
+      [699, "one", 154, 2, false],
+      [567, "one", 22, 5, false],
+      [566, "one", 22, 5, true],
     ]) {
-      state.set("herdr-control.usageCollapsed", collapsed);
+      const cardHeight = { rows: 217, lines: 94, one: 34 }[form];
+      const restHeight = height >= 700 ? 178 : 82;
+      const open = form === "rows";
+      state.set("herdr-control.usageSheet", open);
       let view = nav.render(cx);
       view.actions.on_size_change({ width: 232, height }, cx);
       view = nav.render(cx);
       renderedElement(view, "nav-header").actions.on_size_change({ width: 212, height: 304 }, cx);
-      renderedElement(view, "nav-footer").actions.on_size_change({ width: 212, height: footerHeight }, cx);
+      renderedElement(view, "nav-footer-rest").actions.on_size_change({ width: 212, height: restHeight }, cx);
+      renderedElement(view, "nav-footer").actions.on_size_change({ width: 212, height: cardHeight + 10 + restHeight }, cx);
       view = nav.render(cx);
+      assert.equal(renderedElement(view, "sidebar-usage").layout.height, cardHeight);
 
       const preview = renderedElement(view, "nav-terminals-preview");
       assert.equal(preview.layout.height, listHeight);
       assert.equal(preview.actions.on_size_change, undefined);
       assert.equal(Boolean(renderedElement(view, "nav").layout.scrollY), scroll);
-      assert.equal(Boolean(renderedElement(view, "sidebar-usage-claude")), collapsed === false);
-      assert.ok(renderedElement(view, "sidebar-usage"));
-      if (collapsed === false) {
-        const opencodeUsage = renderedText(renderedElement(view, "sidebar-usage-opencode"));
-        assert.match(opencodeUsage, /week limit reached · resets in 2d/);
-        assert.match(opencodeUsage, /5h 55%/);
-        assert.match(opencodeUsage, /week 0%/);
-        assert.match(opencodeUsage, /month 88%/);
-        assert.doesNotMatch(opencodeUsage, /\$80 this period/);
-      }
+      assert.equal(renderedElement(view, "usage-popover").isOpen, open);
+      const closed = ["claude", "codex", "antigravity", "opencode"].flatMap((id) => {
+        const program = renderedElement(view, `sidebar-usage-${id}`);
+        return program ? [renderedText(program).split("\n").filter(Boolean).join(" ")] : [];
+      });
+      assert.deepEqual(closed, {
+        rows: [
+          "Claude 5h 93% week 61% Fable 71%", "Codex 5h 74% week 13%",
+          "Antigravity 5h 89% week 72% Cl/GPT 18%", "OpenCode 5h 55% week 0%",
+        ],
+        lines: ["Claude week 61%", "Codex week 13%", "Antigravity Cl/GPT 18%", "OpenCode week 0%"],
+        one: ["OpenCode week 0%"],
+      }[form]);
+      const sheet = renderedText(renderedElement(view, "usage-sheet"));
+      assert.match(sheet, /5 hours\nback in 2h 30m\n74% left/);
+      assert.match(sheet, /Week, Fable\n/);
+      assert.match(sheet, /Week, Claude and GPT\nback in .* · read 4\dm ago\n18% left/);
+      assert.match(sheet, /week limit reached · resets in 2d/);
+      assert.match(sheet, /Week\nback in 2d \(.*\)\nused up/);
       assert.ok(renderedElement(view, "stream-switch-row"));
       assert.equal(Boolean(renderedElement(view, "tailnet-card")), height >= 700);
       const back = renderedElement(view, "return-terminal");
@@ -421,14 +452,16 @@ test("screenshot commands drive the layout, panel and tab in live and demo modes
         await send("stream-off");
         assert.equal(state.get(STREAM_KEY), false);
         await send("usage-collapse");
-        assert.equal(state.get("herdr-control.usageCollapsed"), true);
+        assert.equal(state.get("herdr-control.usageSheet"), false);
         await send("usage-expand");
-        assert.equal(state.get("herdr-control.usageCollapsed"), false);
+        assert.equal(state.get("herdr-control.usageSheet"), true);
         if (part === "nav" && demo) {
           owner.height = 800;
-          assert.match(renderedText(owner.render(cx)), /^OpenCode$/m);
+          assert.equal(renderedElement(owner.render(cx), "usage-popover").isOpen, true);
           await send("usage-collapse");
-          assert.doesNotMatch(renderedText(owner.render(cx)), /^OpenCode$/m);
+          assert.equal(renderedElement(owner.render(cx), "usage-popover").isOpen, false);
+          renderedElement(owner.render(cx), "usage-popover").actions.on_open_change(true, cx);
+          assert.equal(state.get("herdr-control.usageSheet"), true);
         }
         await send("goto-agents-unknown");
         assert.equal(owner.currentAgentsTab(), "catalog");
@@ -845,20 +878,20 @@ test("usage rows combine today's machine tokens with the newest provider limits"
     {
       id: "claude", label: "Claude", five: 87, week: 46,
       windows: [
-        { key: "five", label: "5h", remaining: 87, resets_at: reset, countdown: "2h 10m" },
-        { key: "week", label: "week", remaining: 46, resets_at: undefined, countdown: "—" },
+        { key: "five", label: "5h", name: "5 hours", short: "5h", separate: false, remaining: 87, resets_at: reset, read_at: nowS - 60, countdown: "2h 10m" },
+        { key: "week", label: "week", name: "Week", short: "week", separate: false, remaining: 46, resets_at: undefined, read_at: nowS - 60, countdown: "—" },
       ],
       countdown: "2h 10m", tokens: "1.2M tok",
     },
     {
       id: "codex", label: "Codex", five: null, week: 0,
-      windows: [{ key: "week", label: "week", remaining: 0, resets_at: reset, countdown: "2h 10m" }],
+      windows: [{ key: "week", label: "week", name: "Week", short: "week", separate: false, remaining: 0, resets_at: reset, read_at: undefined, countdown: "2h 10m" }],
       countdown: "—", tokens: "—",
     },
     { id: "antigravity", label: "Antigravity", five: null, week: null, countdown: "—", tokens: "~10K tok" },
     {
       id: "opencode", label: "OpenCode", five: 57, week: null,
-      windows: [{ key: "five", label: "5h", remaining: 57, resets_at: undefined, countdown: "—" }],
+      windows: [{ key: "five", label: "5h", name: "5 hours", short: "5h", separate: false, remaining: 57, resets_at: undefined, read_at: undefined, countdown: "—" }],
       countdown: "—", tokens: "100 tok",
       goSpend: {
         usd: 0, capUsd: 80, periodStart: "2026-10-24", partial: true,
@@ -891,7 +924,6 @@ test("usage rows include installed providers with no tokens and keep Codex windo
   } }];
   const rows = buildUsageRows(entries, now);
   assert.deepEqual(rows.map((row) => row.id), ["claude", "codex", "antigravity", "opencode"]);
-  assert.equal(rows[0].hint, "Open a Claude session");
   assert.deepEqual(rows[1].windows.map(({ label, remaining, countdown }) => [label, remaining, countdown]), [["30d", 27, "12d 4h"]]);
   assert.equal(rows[1].week, null);
   assert.deepEqual(
@@ -1022,13 +1054,13 @@ test("collector validation drops bad Claude window labels but keeps the window",
   assert.equal(exact.limits.claude.week_fable.label, "x".repeat(32));
 });
 
-test("formatStaleAge and usage rows show staleness when limits are older than 10 minutes", () => {
+test("formatStaleAge and usage rows show staleness when limits are older than 15 minutes", () => {
   const now = new Date("2026-11-21T12:00:00Z");
   const nowS = now.getTime() / 1000;
 
   assert.equal(formatStaleAge(nowS, nowS), null);
-  assert.equal(formatStaleAge(nowS - 600, nowS), null);
-  assert.equal(formatStaleAge(nowS - 601, nowS), "10m ago");
+  assert.equal(formatStaleAge(nowS - 900, nowS), null);
+  assert.equal(formatStaleAge(nowS - 901, nowS), "15m ago");
   assert.equal(formatStaleAge(nowS - 36 * 60, nowS), "36m ago");
   assert.equal(formatStaleAge(nowS - 2 * 3600, nowS), "2h ago");
   assert.equal(formatStaleAge(nowS - 26 * 3600, nowS), "1d ago");
@@ -1079,7 +1111,6 @@ test("live collector shape keeps Codex 30d window and installed OpenCode through
   assert.equal(clean.limits.codex.month.window_minutes, 43200);
   const rows = buildUsageRows([{ machine: null, result: clean }], now);
   assert.deepEqual(rows.map((row) => row.id), ["claude", "codex", "antigravity", "opencode"]);
-  assert.equal(rows[0].hint, "Open a Claude session");
   assert.deepEqual(
     rows[1].windows.map(({ label, remaining, countdown }) => [label, remaining, countdown]),
     [["30d", 20, "2d 5h"]],
@@ -1089,15 +1120,10 @@ test("live collector shape keeps Codex 30d window and installed OpenCode through
   assert.equal(rows[3].tokens, "—");
 });
 
-test("sidebar switches to single-line cards at the short-height boundaries", () => {
-  for (const height of [900, 1150]) {
-    assert.deepEqual(sidebarLayout(height), { usageCollapsed: false, tailnetCompact: false });
-  }
-  for (const height of [700, 800, 899.5]) {
-    assert.deepEqual(sidebarLayout(height), { usageCollapsed: true, tailnetCompact: false });
-  }
+test("the Tailnet card becomes one line below 700 px", () => {
+  for (const height of [700, 899.5, 1150]) assert.deepEqual(sidebarLayout(height), { tailnetCompact: false });
   for (const height of [1, 699.5, 0, -1, null, undefined, NaN, Infinity]) {
-    assert.deepEqual(sidebarLayout(height), { usageCollapsed: true, tailnetCompact: true });
+    assert.deepEqual(sidebarLayout(height), { tailnetCompact: true });
   }
 });
 
@@ -1155,15 +1181,298 @@ test("empty spaces do not consume rows in the terminal preview", () => {
   assert.deepEqual(sidebarTerminalPreview([empty], 192), { groups: [], totalTabs: 0, hiddenTabs: 0 });
 });
 
-test("collapsed usage highlights the lowest five-hour quota or falls back to token activity", () => {
-  const claude = { label: "Claude", five: 52, tokens: "—" };
-  const codex = { label: "Codex", five: 0, tokens: "—" };
-  const opencode = { label: "OpenCode", five: null, tokens: "100 tok" };
-  assert.equal(summarizeUsageCard([claude, codex, opencode]), "Codex · 5h 0%");
-  assert.equal(summarizeUsageCard([claude, codex, opencode], { compact: true }), "5h 0%");
-  assert.equal(summarizeUsageCard([opencode]), "OpenCode · 100 tok");
-  assert.equal(summarizeUsageCard([{ ...claude, five: null }, { ...codex, five: null }]), "2 providers");
-  assert.equal(summarizeUsageCard([]), "—");
+const usageNow = new Date(2026, 10, 20, 12);
+const usageNowS = usageNow.getTime() / 1000;
+const usageCard = (limits, installed = {}) => buildUsageCard(buildUsageRows([
+  { machine: null, result: validateCollectorResult({ version: 1, limits, installed }) },
+], usageNow), usageNow);
+const limitOf = (remaining, minutes, extra = {}) => ({ remaining, resets_at: usageNowS + minutes * 60, read_at: usageNowS, ...extra });
+
+const closedRows = (item) => item.rows.map(({ label, value, tone }) => [label, value, tone]);
+const groupWeek = (remaining, group) => limitOf(remaining, 4000, { window_minutes: 10080, group });
+
+test("the closed card names 5h and week, each with its own color", () => {
+  const card = usageCard({
+    claude: { five: limitOf(93, 60), week: limitOf(61, 4000), read_at: usageNowS },
+    codex: { five: limitOf(80, 60), week: limitOf(13, 4000), read_at: usageNowS },
+    antigravity: { five: limitOf(0, 60, { group: "Gemini" }), week: limitOf(26, 4000, { group: "Gemini" }), read_at: usageNowS },
+  });
+  assert.deepEqual(card.map(closedRows), [
+    [["5h", "93%", "ok"], ["week", "61%", "ok"]],
+    [["5h", "80%", "ok"], ["week", "13%", "scarce"]],
+    [["5h", "0%", "out"], ["week", "26%", "ok"]],
+  ]);
+  assert.deepEqual(card.map(({ line }) => [line.label, line.value]), [["week", "61%"], ["week", "13%"], ["5h", "0%"]]);
+  assert.equal(tightestProgram(card).id, "antigravity");
+  assert.equal(tightestProgram([]), null);
+  assert.equal(describeUsage(card), "Claude · 5h 93% · week 61%\nCodex · 5h 80% · week 13%\nAntigravity · 5h 0% · week 26%");
+});
+
+test("Claude's week of a single model always has the third row, and only the tightest further limit", () => {
+  const claude = (extra) => usageCard({ claude: {
+    five: limitOf(93, 60), week: limitOf(61, 4000), ...extra, read_at: usageNowS,
+  } })[0];
+  const main = [["5h", "93%", "ok"], ["week", "61%", "ok"]];
+  assert.deepEqual(closedRows(claude({})), main);
+  assert.deepEqual(closedRows(claude({ week_fable: groupWeek(71, "Fable") })), [...main, ["Fable", "71%", "ok"]]);
+  // The rule holds for any model, and for one whose number is unknown.
+  assert.deepEqual(closedRows(claude({ week_new: groupWeek(100, "New") })), [...main, ["New", "100%", "ok"]]);
+  assert.deepEqual(closedRows(claude({ week_fable: groupWeek(null, "Fable") })), [...main, ["Fable", "—", "unknown"]]);
+  assert.deepEqual(closedRows(claude({ week_fable: groupWeek(71, "Fable"), week_opus: groupWeek(40, "Opus") })),
+    [...main, ["Opus", "40%", "ok"]]);
+  // Another further limit takes the row only when it is scarce and tighter.
+  const month = (remaining) => limitOf(remaining, 9000, { window_minutes: 43200 });
+  assert.deepEqual(closedRows(claude({ week_fable: groupWeek(71, "Fable"), month: month(26) })), [...main, ["Fable", "71%", "ok"]]);
+  assert.deepEqual(closedRows(claude({ week_fable: groupWeek(71, "Fable"), month: month(20) })), [...main, ["month", "20%", "scarce"]]);
+  assert.deepEqual(closedRows(claude({ week_fable: groupWeek(10, "Fable"), month: month(20) })), [...main, ["Fable", "10%", "scarce"]]);
+  assert.deepEqual(closedRows(claude({ week_fable: groupWeek(25, "Fable") })), [...main, ["Fable", "25%", "scarce"]]);
+  const both = claude({ week_fable: groupWeek(25, "Fable"), week_opus: groupWeek(4, "Opus") });
+  assert.deepEqual(closedRows(both), [...main, ["Opus", "4%", "scarce"]]);
+  assert.equal(describeUsage([both]), "Claude · 5h 93% · week 61% · Week, Opus 4%");
+  // A low window names the tightest limit, whichever it is.
+  assert.equal(claude({ week_fable: groupWeek(40, "Fable") }).line.label, "Fable");
+});
+
+test("a model's week of another program gets a third row only at 25% or below", () => {
+  const codex = (remaining) => closedRows(usageCard({ codex: {
+    five: limitOf(93, 60), week: limitOf(61, 4000), week_spark: groupWeek(remaining, "Spark"), read_at: usageNowS,
+  } })[0]);
+  assert.deepEqual(codex(26).map(([label]) => label), ["5h", "week"]);
+  assert.deepEqual(codex(25).at(-1), ["Spark", "25%", "scarce"]);
+});
+
+test("Antigravity's two rows are the Gemini group, the other group is a third row when scarce", () => {
+  const agy = (remaining) => usageCard({ antigravity: {
+    five: limitOf(89, 60, { group: "Gemini" }), week: limitOf(72, 4000, { group: "Gemini" }),
+    five_claude_and_gpt: limitOf(100, 60, { window_minutes: 300, group: "Claude and GPT" }),
+    week_claude_and_gpt: groupWeek(remaining, "Claude and GPT"), read_at: usageNowS,
+  } })[0];
+  assert.deepEqual(closedRows(agy(96)).map(([label]) => label), ["5h", "week"]);
+  assert.deepEqual(closedRows(agy(18)), [["5h", "89%", "ok"], ["week", "72%", "ok"], ["Cl/GPT", "18%", "scarce"]]);
+});
+
+test("a limit the program does not have gets no row, an unknown one a dash", () => {
+  const codex = (limits) => closedRows(usageCard({ codex: { ...limits, read_at: usageNowS } })[0]);
+  assert.deepEqual(codex({ five: null, week: limitOf(60, 4000) }), [["week", "60%", "ok"]]);
+  assert.deepEqual(codex({ five: { remaining: null, resets_at: null }, week: limitOf(60, 4000) }),
+    [["5h", "—", "unknown"], ["week", "60%", "ok"]]);
+  // A plan with neither 5h nor week still shows the limit it has.
+  assert.deepEqual(codex({ month: limitOf(80, 4000, { window_minutes: 43200 }) }), [["month", "80%", "ok"]]);
+});
+
+test("OpenCode's month appears when it is scarce or its log names it as reached", () => {
+  const opencode = (limits) => closedRows(usageCard({ opencode: limits })[0]);
+  const windows = (month) => ({
+    five: limitOf(55, 60, { window_minutes: 300 }), week: limitOf(40, 4000, { window_minutes: 10080 }),
+    month: limitOf(month, 9000, { window_minutes: 43200 }), source: "api", read_at: usageNowS,
+  });
+  const reached = (window) => ({ reached: { window, resets_at: usageNowS + 9000 } });
+  const main = [["5h", "55%", "ok"], ["week", "40%", "ok"]];
+  assert.deepEqual(opencode(windows(26)), main);
+  assert.deepEqual(opencode(windows(20)), [...main, ["month", "20%", "scarce"]]);
+  assert.deepEqual(opencode({ ...windows(90), ...reached("monthly") }), [...main, ["month", "0%", "out"]]);
+  assert.deepEqual(opencode({ ...reached("monthly"), source: "log" }),
+    [["5h", "—", "unknown"], ["week", "—", "unknown"], ["month", "0%", "out"]]);
+  assert.deepEqual(opencode({ ...reached("weekly"), source: "log" }), [["5h", "—", "unknown"], ["week", "0%", "out"]]);
+});
+
+test("the closed card gives way: rows, then one named limit per program, then one program", () => {
+  const card = usageCard({
+    claude: { five: limitOf(93, 60), week: limitOf(61, 4000), read_at: usageNowS },
+    codex: { five: limitOf(80, 60), week: limitOf(13, 4000), week_spark: groupWeek(20, "GPT-5.3-Codex-Spark"), read_at: usageNowS },
+  });
+  const shape = (available, options) => {
+    const { form, height, programs } = fitUsageCard(card, available, options);
+    return [form, height, programs.map(({ rows }) => rows.map(({ label, value }) => `${label} ${value}`))];
+  };
+  const rows = ["rows", 113, [["5h 93%", "week 61%"], ["5h 80%", "week 13%", "Spark 20%"]]];
+  const lines = ["lines", 54, [["week 61%"], ["week 13%"]]];
+  assert.deepEqual(shape(113), rows);
+  assert.deepEqual(shape(112.9), lines);
+  assert.deepEqual(shape(54), lines);
+  assert.deepEqual(shape(53.9), ["one", 34, [["week 13%"]]]);
+  assert.deepEqual(shape(0), ["one", 34, [["week 13%"]]]);
+  // The rail shortens the names and puts a longer one above its percent.
+  assert.deepEqual(shape(200, { narrow: true }), ["rows", 200, [["5h 93%", "wk 61%"], ["5h 80%", "wk 13%", "Spark 20%"]]]);
+  assert.deepEqual(shape(199, { narrow: true }), ["lines", 109, [["wk 61%"], ["wk 13%"]]]);
+  assert.deepEqual(shape(108, { narrow: true }), ["one", 59, [["wk 13%"]]]);
+  assert.equal(fitUsageCard([], 500), null);
+});
+
+test("the Usage card has no room until the fixed parts are measured, and the list keeps its reserve", () => {
+  assert.equal(usageCardRoom({ height: 900, fixedHeights: [300, null], listHeight: 100 }), 0);
+  assert.equal(usageCardRoom({ height: null, fixedHeights: [300], listHeight: 100 }), 0);
+  assert.equal(usageCardRoom({ height: 900, fixedHeights: [300, 200], listHeight: 100 }), 300);
+  assert.equal(usageCardRoom({ height: 500, fixedHeights: [300, 200], listHeight: 100 }), 0);
+  assert.equal(sidebarListReserve([]), 26);
+  assert.equal(sidebarListReserve([{ id: "a", tabs: [{ id: "t" }] }]), 46);
+  assert.equal(sidebarListReserve(getDemoData(new Date()).spacesList), 100);
+});
+
+test("the narrow rail names its limits too and shrinks by measured height", () => {
+  const cx = { spawn() {}, notify() {}, timer: { every() {} } };
+  state.set("test.layout", controlLayout);
+  setDemo(true);
+  try {
+    const nav = new HerdrControl();
+    nav.init({ part: "nav" }, cx);
+    const at = (height) => {
+      nav.render(cx).actions.on_size_change({ width: 72, height }, cx);
+      let view = nav.render(cx);
+      renderedElement(view, "nav-rail-header").actions.on_size_change({ width: 60, height: 370 }, cx);
+      renderedElement(view, "nav-rail-rest").actions.on_size_change({ width: 60, height: 72 }, cx);
+      view = nav.render(cx);
+      return ["claude", "antigravity", "opencode"].map((id) => {
+        const el = renderedElement(view, `sidebar-usage-${id}`);
+        return el && renderedText(el).split("\n").filter(Boolean).join(" ");
+      });
+    };
+    assert.deepEqual(at(1100), ["Claude 5h 93% wk 61% Fable 71%", "Antigravity 5h 89% wk 72% Cl/GPT 18%", "OpenCode 5h 55% wk 0%"]);
+    assert.deepEqual(at(750), ["Claude wk 61%", "Antigravity Cl/GPT 18%", "OpenCode wk 0%"]);
+    assert.deepEqual(at(600), [null, null, "OpenCode wk 0%"]);
+  } finally {
+    state.clear();
+    calls.length = 0;
+  }
+});
+
+test("a window that was reset since the last answer is unknown, never full", () => {
+  const [claude] = usageCard({ claude: {
+    five: { remaining: 4, resets_at: usageNowS - 60, read_at: usageNowS - 3600 },
+    week: { remaining: null, resets_at: null, read_at: usageNowS - 3600 },
+    read_at: usageNowS - 3600,
+  } });
+  assert.deepEqual(closedRows(claude), [["5h", "—", "unknown"], ["week", "—", "unknown"]]);
+  assert.deepEqual(claude.limits.map(({ left, detail }) => [left, detail]), [
+    ["unknown", "was reset, not asked since · read 1h ago"],
+    ["unknown", "was reset, not asked since · read 1h ago"],
+  ]);
+});
+
+test("every limit tells its own age", () => {
+  const [claude] = usageCard({ claude: {
+    five: limitOf(50, 60), week: limitOf(40, 90, { read_at: usageNowS - 5 * 3600 }), read_at: usageNowS,
+  } });
+  assert.deepEqual(claude.limits.map(({ detail }) => detail), ["back in 1h", "back in 1h 30m · read 5h ago"]);
+});
+
+test("a program that is cut off is used up whatever its percentages say", () => {
+  const codex = (until) => usageCard({ codex: {
+    five: limitOf(74, 130), week: limitOf(60, 4000), reached: { until }, read_at: usageNowS,
+  } })[0];
+  // No percentage explains it, so the card says so in a row of its own.
+  assert.deepEqual(closedRows(codex(null)), [["5h", "74%", "ok"], ["week", "60%", "ok"], ["used up", "", "out"]]);
+  assert.deepEqual([codex(null).line.label, codex(null).notice], ["used up", "Used up"]);
+  assert.equal(describeUsage([codex(null)]), "Codex · 5h 74% · week 60% · used up");
+  assert.equal(codex(usageNowS + 130 * 60).notice, "Used up, back in 2h 10m (14:10)");
+  assert.equal(codex(usageNowS + 48 * 3600).notice, "Used up, back in 2d (Sun 12:00)");
+  assert.equal(codex(usageNowS - 1).line.value, "60%");
+  const [empty] = usageCard({ codex: {
+    five: limitOf(74, 130), week: limitOf(0, 4000), reached: { until: null }, read_at: usageNowS,
+  } });
+  assert.deepEqual(closedRows(empty), [["5h", "74%", "ok"], ["week", "0%", "out"]]);
+});
+
+test("a sliver that is left does not read as used up", () => {
+  const [claude] = usageCard({ claude: { five: limitOf(0.4, 60), read_at: usageNowS } });
+  assert.deepEqual([claude.line.value, claude.line.tone, claude.limits[0].left], ["1%", "scarce", "1% left"]);
+});
+
+test("a program without numbers says why in a few words", () => {
+  const [codex] = usageCard({ codex: { five: null, week: null, problem: "not signed in" } }, { codex: true });
+  assert.deepEqual([closedRows(codex), codex.problem, codex.limits],
+    [[["5h", "—", "unknown"], ["week", "—", "unknown"]], "Not signed in", []]);
+  assert.equal(describeUsage([codex]), "Codex · 5h — · week — · Not signed in");
+  assert.deepEqual(usageCard({ codex: null }, { codex: false }), []);
+});
+
+test("the freshest machine supplies the numbers of a program", () => {
+  const entry = (remaining, at) => ({ result: { limits: { codex: { week: { ...limitOf(remaining, 60), read_at: at }, read_at: at } } } });
+  const rows = buildUsageRows([entry(90, usageNowS - 600), entry(13, usageNowS), entry(50, usageNowS - 60)], usageNow);
+  assert.equal(rows[0].week, 13);
+});
+
+test("a run that never comes back does not block the next one, and its late result does not count", () => {
+  let now = 0;
+  const runs = createRunGuard(70_000, () => now);
+  const first = runs.start("local");
+  assert.equal(runs.start("local"), null);
+  now = 69_999;
+  assert.equal(runs.start("local"), null);
+  now = 70_000;
+  const second = runs.start("local");
+  assert.ok(second);
+  assert.equal(runs.touch("local", first), false);
+  runs.end("local", first);
+  assert.equal(runs.start("local"), null, "the abandoned run does not end the new one");
+  runs.end("local", second);
+  assert.ok(runs.start("local"));
+});
+
+test("the collector asks again after a hanging run", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+  let tick;
+  let count = 0;
+  const cx = { timer: { every: (_ms, task) => { tick = task; } }, spawn: (job) => { job(); } };
+  transport.exec = () => { count += 1; return new Promise(() => {}); };
+  try {
+    startCollector("nav", cx);
+    t.mock.timers.setTime(1_060_000);
+    tick(cx);
+    assert.equal(count, 1);
+    t.mock.timers.setTime(1_120_000);
+    tick(cx);
+    assert.equal(count, 2);
+  } finally {
+    transport.exec = null;
+    state.clear();
+  }
+});
+
+test("Refresh asks for the limits only and keeps the rest of the snapshot", async () => {
+  const argvs = [];
+  const old = { version: 1, system: { hostname: "example" }, limits: { codex: { week: limitOf(50, 60), read_at: usageNowS } } };
+  const fresh = { version: 1, installed: { codex: true }, limits: { codex: { week: { ...limitOf(13, 60), read_at: usageNowS + 9 }, read_at: usageNowS + 9 } } };
+  state.set(COLLECT_KEY, { schema: 1, machines: { local: { result: old, at: 7, error: null } } });
+  transport.exec = async (_command, argv) => { argvs.push(argv); return { code: 0, stdout: JSON.stringify(fresh) }; };
+  try {
+    const asking = refreshLimits();
+    assert.equal(askingLimits(), true);
+    await refreshLimits();
+    await asking;
+    assert.equal(askingLimits(), false);
+    assert.equal(argvs.length, 1);
+    assert.equal(argvs[0].at(-1), "--limits");
+    const entry = collectedEntry();
+    assert.equal(entry.at, 7);
+    assert.equal(entry.result.system.hostname, "example");
+    assert.equal(entry.result.limits.codex.week.remaining, 13);
+    assert.equal(keepNewerLimits(entry.result, old).limits.codex.week.remaining, 13);
+    setDemo(true);
+    await refreshLimits();
+    assert.equal(argvs.length, 1);
+  } finally {
+    transport.exec = null;
+    state.clear();
+  }
+});
+
+test("the catalog's health check never starts agy on Windows", async () => {
+  const commands = [];
+  transport.exec = async (command, argv) => { commands.push([command, argv.at(-1)]); return { code: 0, stdout: "1.6.2\n" }; };
+  try {
+    const owner = new HerdrControl();
+    const jobs = [];
+    const cx = { notify() {}, spawn: (job) => jobs.push(job(cx)) };
+    owner.runAgentHealthChecks([{ id: "a", cmd: "agy" }, { id: "b", cmd: "codex" }], cx);
+    await Promise.all(jobs);
+    assert.equal(commands.some(([command]) => /agy/.test(command)), false);
+    assert.ok(commands.some(([, last]) => last === "--agy-version"));
+    assert.equal(owner.healthChecks.a.version, "1.6.2");
+  } finally {
+    transport.exec = null;
+    state.clear();
+  }
 });
 
 test("the OpenCode log signal appears without tokens, takes priority, and expires", () => {
@@ -1188,8 +1497,7 @@ test("the OpenCode log signal appears without tokens, takes priority, and expire
   const rows = buildUsageRows([{ result }], now);
   assert.equal(rows[1].limitNotice, "monthly limit reached · resets Nov 24");
   assert.equal(rows[1].tokens, "—");
-  assert.equal(summarizeUsageCard(rows), "OpenCode · monthly limit reached · resets Nov 24");
-  assert.equal(summarizeUsageCard(rows, { compact: true }), "Limit reached");
+  assert.deepEqual([buildUsageCard(rows, now)[1].line.label, buildUsageCard(rows, now)[1].line.value], ["month", "0%"]);
   assert.deepEqual(buildUsageRows([{ result }], reset).map((row) => row.id), ["codex"]);
 });
 
@@ -1242,8 +1550,7 @@ test("a rate-limited OpenCode window takes priority over a log signal and other 
   const opencode = rows.find((row) => row.id === "opencode");
   assert.equal(opencode.limitNotice, "5h limit reached · resets in 2h");
   assert.equal(opencode.five, 0);
-  assert.equal(summarizeUsageCard(rows), "OpenCode · 5h limit reached · resets in 2h");
-  assert.equal(summarizeUsageCard(rows, { compact: true }), "Limit reached");
+  assert.equal(tightestProgram(buildUsageCard(rows, now)).id, "opencode");
 
   // Bad types and unknown statuses are dropped, not rendered.
   assert.equal(validateCollectorResult({ ports: [], limits: { opencode: {
@@ -1268,11 +1575,11 @@ test("an OpenCode row without live windows falls back to the spend estimate", ()
   assert.equal(row.week, null);
   assert.equal(row.limitNotice, undefined);
   assert.equal(row.goSpend.label, "~$0.09 / $80 this period (est.)");
-  assert.equal(summarizeUsageCard([row]), "OpenCode · 1M tok");
+  assert.equal(buildUsageCard([row], now)[0].today, "1M tok today · ~$0.09 / $80 this period (est.)");
 });
 
-test("the Usage card renders live OpenCode windows and keeps the estimate in details", () => {
-  const now = new Date("2026-11-27T12:00:00Z");
+test("the Usage card renders live OpenCode windows and keeps the estimate in the sheet", () => {
+  const now = new Date();
   const nowS = now.getTime() / 1000;
   const result = validateCollectorResult({
     version: 1,
@@ -1285,12 +1592,11 @@ test("the Usage card renders live OpenCode windows and keeps the estimate in det
       source: "api", read_at: nowS,
     } },
     usage: { days: [{
-      date: "2026-11-27", provider: "opencode", model: "deepseek-v4.1-flash", input: 1_000_000,
+      date: localIsoDate(now), provider: "opencode", model: "deepseek-v4.1-flash", input: 1_000_000,
     }] },
   });
   state.set("test.layout", controlLayout);
   state.set(COLLECT_KEY, { schema: 1, machines: { local: { result, at: now.getTime(), error: null } } });
-  state.set("herdr-control.usageCollapsed", false);
   setDemo(false);
   const cx = { spawn() {}, notify() {}, timer: { every() {} } };
   try {
@@ -1299,11 +1605,11 @@ test("the Usage card renders live OpenCode windows and keeps the estimate in det
     let view = nav.render(cx);
     view.actions.on_size_change({ width: 1200, height: 1000 }, cx);
     view = nav.render(cx);
-    const text = renderedText(renderedElement(view, "sidebar-usage-opencode"));
-    assert.match(text, /5h 99%/);
-    assert.match(text, /week 87%/);
-    assert.match(text, /month 94%/);
-    assert.doesNotMatch(text, /\$80 this period/);
+    assert.match(renderedText(renderedElement(view, "sidebar-usage-opencode")), /87%/);
+    const text = renderedText(renderedElement(view, "usage-program-opencode"));
+    assert.match(text, /5 hours\n.*\n99% left/);
+    assert.match(text, /Week\n.*\n87% left/);
+    assert.match(text, /Month\n.*\n94% left/);
   } finally {
     state.clear();
     setDemo(false);

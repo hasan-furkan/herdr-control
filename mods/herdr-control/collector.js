@@ -4,7 +4,7 @@
 import { exec, machines, shared, setShared, checking } from "herdr";
 import { inControlLayout } from "./nav.js";
 import { isDemo } from "./demo-mode.js";
-import { INVALID_COLLECTOR_RESULT, validateCollectorResult } from "./data.js";
+import { INVALID_COLLECTOR_RESULT, createRunGuard, keepNewerLimits, validateCollectorResult } from "./data.js";
 // The bootstrap contains the source of collector/collect.py.
 import { COLLECTOR_BOOTSTRAP, COLLECTOR_PYTHON_FLAGS } from "./collector/packed.js";
 
@@ -12,6 +12,8 @@ export const COLLECT_KEY = "herdr-control.collect";
 const COLLECT_SCHEMA = 1;
 const COLLECT_INTERVAL_MS = 60000;
 const COLLECT_TIMEOUT_MS = 50000;
+export const ASKING_KEY = "herdr-control.askingLimits";
+const LIMITS_TIMEOUT_MS = 40000;
 
 export const PYTHON_CANDIDATES = [
   { id: "python3", cmd: "python3", prefix: [] },
@@ -81,6 +83,56 @@ function writeMachineEntry(key, result, at, error) {
   setShared(COLLECT_KEY, { schema: COLLECT_SCHEMA, machines: nextMachines });
 }
 
+// The interpreter that worked last for a local question.
+let limitsPython = null;
+
+async function runLocal(args, timeout) {
+  let lastErr = null;
+  for (const candidate of limitsPython ? [limitsPython] : PYTHON_CANDIDATES) {
+    try {
+      const res = await exec(candidate.cmd,
+        [...candidate.prefix, ...COLLECTOR_PYTHON_FLAGS, "-c", COLLECTOR_BOOTSTRAP, ...args], { timeout });
+      if (res?.code === 0) {
+        limitsPython = candidate;
+        return res.stdout;
+      }
+      lastErr = new Error("could not read");
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  limitsPython = null;
+  throw lastErr;
+}
+
+/** Antigravity's version, read from its file. Starting it could open its updater's window. */
+export async function agyVersion() {
+  return String(await runLocal(["--agy-version"], 10000)).trim();
+}
+
+/** True while a "Refresh" runs. The time limit frees the button when a run never comes back. */
+export function askingLimits() {
+  const since = shared(ASKING_KEY);
+  return Number.isFinite(since) && Math.abs(Date.now() - since) < LIMITS_TIMEOUT_MS + 5000;
+}
+
+/** Ask the programs for their limits now, whatever the regular run is doing. */
+export async function refreshLimits() {
+  if (isDemo() || askingLimits()) return;
+  setShared(ASKING_KEY, Date.now());
+  try {
+    const fresh = parseCollectorOutput(await runLocal(["--limits"], LIMITS_TIMEOUT_MS), false);
+    const entry = storedMachines().local;
+    if (!fresh?.limits || isDemo()) return;
+    const result = { ...(entry?.result ?? fresh), limits: keepNewerLimits(entry?.result, fresh).limits, installed: fresh.installed ?? entry?.result?.installed };
+    writeMachineEntry("local", result, undefined, entry?.error);
+  } catch {
+    // The old numbers stay, with their own times.
+  } finally {
+    setShared(ASKING_KEY, null);
+  }
+}
+
 export function shouldRunCollector(part) {
   return part === "nav" || (part === null && !inControlLayout());
 }
@@ -88,7 +140,7 @@ export function shouldRunCollector(part) {
 export function startCollector(part, cx) {
   if (checking()) return null;
 
-  const inFlight = new Set();
+  const runs = createRunGuard(COLLECT_TIMEOUT_MS + 20000);
   const rememberedPython = new Map();
 
   async function tryPython(candidate, machineName) {
@@ -107,8 +159,8 @@ export function startCollector(part, cx) {
   async function collectOne(machineName) {
     if (isDemo()) return;
     const key = machineKey(machineName);
-    if (inFlight.has(key)) return;
-    inFlight.add(key);
+    const run = runs.start(key);
+    if (!run) return;
 
     try {
       const remembered = rememberedPython.get(key);
@@ -118,15 +170,15 @@ export function startCollector(part, cx) {
 
       let lastErr = null;
       for (const candidate of candidates) {
-        if (isDemo()) return;
+        if (isDemo() || !runs.touch(key, run)) return;
         try {
           const attempt = await tryPython(candidate, machineName);
-          if (isDemo()) return;
+          if (isDemo() || !runs.touch(key, run)) return;
           if (attempt.ok) {
             rememberedPython.set(key, candidate);
             writeMachineEntry(
               key,
-              attempt.result,
+              keepNewerLimits(collectedEntry(machineName)?.result, attempt.result),
               attempt.result ? Date.now() : null,
               attempt.result ? null : INVALID_COLLECTOR_RESULT,
             );
@@ -141,9 +193,9 @@ export function startCollector(part, cx) {
         }
       }
 
-      if (!isDemo()) writeMachineEntry(key, undefined, undefined, normalizeError(lastErr));
+      if (!isDemo() && runs.touch(key, run)) writeMachineEntry(key, undefined, undefined, normalizeError(lastErr));
     } finally {
-      inFlight.delete(key);
+      runs.end(key, run);
     }
   }
 

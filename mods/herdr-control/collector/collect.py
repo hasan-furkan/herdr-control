@@ -11,9 +11,11 @@ import hashlib
 import heapq
 import ipaddress
 import json
+import mmap
 import os
 from pathlib import Path
 import platform
+from queue import Empty, Queue
 import re
 import shutil
 import shlex
@@ -23,7 +25,7 @@ import stat
 import subprocess
 import sys
 import tempfile
-from threading import Event, Lock, Thread
+from threading import Event, Lock, Thread, Timer
 import time
 import urllib.error
 import urllib.request
@@ -60,27 +62,36 @@ MAX_ERROR_CHARS = 200
 MAX_PROBE_BYTES = 256 * 1024
 DOCKER_PS_FIELDS = ("ID", "Names", "Name", "Image", "State", "Status", "Ports")
 DOCKER_STATS_FIELDS = ("ID", "Container", "Name", "CPUPerc", "MemUsage", "MemPerc", "NetIO")
-AGY_TIMEOUT = 20
-AGY_CACHE_TTL_WINDOWS_S = 3600
-AGY_CACHE_TTL_UNIX_S = 300
-AGY_CACHE_TTL_S = AGY_CACHE_TTL_WINDOWS_S if IS_WINDOWS else AGY_CACHE_TTL_UNIX_S
-AGY_PROBE_COOLDOWN_S = 60
-CLAUDE_USAGE_TIMEOUT = 15
-CLAUDE_USAGE_INTERVAL = 300
-CLAUDE_USAGE_MODEL_WINDOW_MINUTES = 10080
-CLAUDE_USAGE_MAX_MODELS = 4
-CLAUDE_USAGE_PROBE_ENV = "HERDR_CONTROL_CLAUDE_PROBE"
-# A supported control request: it asks the CLI for local quota state and never a model turn.
-CLAUDE_USAGE_REQUEST = json.dumps({
+# Each program is asked at most once per ASK_INTERVAL; "Refresh" may ask again after ASK_FRESH_INTERVAL.
+ASK_INTERVAL = 300
+ASK_FRESH_INTERVAL = 10
+ASK_TIMEOUT = 15
+ASK_LOCK_STALE = 60
+ASK_CACHE_VERSION = 2
+ASK_CACHE_FILES = {"claude": "claude-usage.json", "codex": "codex-quota.json", "antigravity": "antigravity-quota.json"}
+MODEL_WINDOWS_MAX = 4
+SAME_RESET_S = 300
+RUN_DEADLINE = 45
+# With an API key in its environment a program reports (or bills) the key instead of the plan.
+API_KEY_RE = re.compile(r"(ANTHROPIC|OPENAI|CODEX|GEMINI|GOOGLE)_(\w+_)?(API_KEY|AUTH_TOKEN)", re.IGNORECASE)
+SIGN_IN_RE = re.compile(r"\b(auth\w*|log(ged)? ?in|sign(ed)? ?in)\b", re.IGNORECASE)
+# agy starts a detached `--bg-updater` with a console window of its own. This variable stops it, known from 1.6.2 on.
+AGY_NO_UPDATE_ENV = "AGY_CLI_DISABLE_AUTO_UPDATE"
+AGY_MIN_VERSION_WINDOWS = (1, 6, 2)
+# A control request: the CLI answers with its quota state. No message is sent and no model turn runs.
+CLAUDE_USAGE_REQUEST = {
     "type": "control_request",
     "request_id": "u1",
     "request": {"subtype": "get_usage", "skip_behaviors": True},
-}, separators=(",", ":")) + "\n"
+}
+CODEX_USAGE_REQUESTS = (
+    {"id": 1, "method": "initialize", "params": {
+        "clientInfo": {"name": "herdr-control", "title": None, "version": "1"}, "capabilities": None}},
+    {"method": "initialized"},
+    {"id": 2, "method": "account/rateLimits/read", "params": {"excludeResetCreditDetails": True}},
+)
 
 
-def agy_cache_ttl_seconds(is_windows=None):
-    win = IS_WINDOWS if is_windows is None else is_windows
-    return AGY_CACHE_TTL_WINDOWS_S if win else AGY_CACHE_TTL_UNIX_S
 LIMIT_PROVIDERS = ("claude", "codex", "antigravity", "opencode")
 RETENTION_DAYS = 31
 NETWORK_RETENTION_DAYS = 62
@@ -2289,34 +2300,87 @@ def _number(value):
     return type(value) in (int, float) and -sys.float_info.max <= value <= sys.float_info.max
 
 
-def _limit_window(remaining, reset):
+def _limit_window(remaining, reset, minutes=None, group=None):
     if not _number(remaining):
         return None
-    return {
+    window = {
         "remaining": round(max(0, min(100, remaining)), 1),
         "resets_at": reset if _number(reset) and reset > 0 else None,
     }
+    if _number(minutes):
+        window["window_minutes"] = minutes
+    if isinstance(group, str) and group.strip():
+        window["group"] = group.strip()[:24].strip()
+    return window
 
 
-def _limit_record(windows, read_at, source="file"):
-    if not isinstance(windows, dict):
-        return None
+def _limit_windows(windows, read_at):
+    """Validate windows from a cache or a file. Each one carries the time it was read."""
     out = {}
-    for name, window in windows.items():
+    for name, window in (windows.items() if isinstance(windows, dict) else ()):
         if not isinstance(window, dict):
             continue
-        parsed = _limit_window(window.get("remaining"), window.get("resets_at"))
+        parsed = _limit_window(window.get("remaining"), window.get("resets_at"),
+                               window.get("window_minutes"), window.get("group"))
         if parsed:
-            if _number(window.get("window_minutes")):
-                parsed["window_minutes"] = window["window_minutes"]
-            if isinstance(window.get("label"), str) and window["label"]:
-                parsed["label"] = window["label"]
-            out[name] = parsed
-    if not any(out.values()):
+            at = window.get("read_at")
+            out[name] = dict(parsed, read_at=at if _number(at) else read_at)
+    return out
+
+
+def _merge_windows(first, second):
+    """Per window the newer reading wins, unless it only repeats a remembered number."""
+    out = dict(first)
+    for name, window in second.items():
+        known = out.get(name)
+        if known is not None:
+            old, new = sorted((known, window), key=lambda item: item["read_at"])
+            window = new
+            if old["resets_at"] and old["resets_at"] > new["read_at"]:
+                later = (new["resets_at"] or old["resets_at"]) - old["resets_at"]
+                # Within one window the rest only shrinks. As much or more left, or an earlier reset,
+                # is a remembered number that was written again.
+                if later < -SAME_RESET_S or (later <= SAME_RESET_S and new["remaining"] >= old["remaining"]):
+                    window = old
+                elif not new["resets_at"]:
+                    window = dict(new, resets_at=old["resets_at"])
+            window = {**{key: old[key] for key in ("window_minutes", "group") if key in old}, **window}
+        out[name] = window
+    return out
+
+
+def _reached(windows):
+    """Is every model blocked? One empty model group stops only its own models."""
+    groups = {}
+    for window in windows.values():
+        groups.setdefault(window.get("group"), []).append(window)
+    untils = []
+    for group in [groups[None]] if None in groups else groups.values():
+        full = [window["resets_at"] for window in group if window["remaining"] == 0]
+        if not full:
+            return None
+        untils.append(max(full) if all(full) else None)
+    return {"until": min(untils) if all(untils) else None} if untils else None
+
+
+def _limit_record(windows, now, source, reached=None, problem=None):
+    """The provider's entry. After a reset nobody knows the number until the program is asked again."""
+    windows = {name: dict(window, remaining=None, resets_at=None)
+               if window["resets_at"] and window["resets_at"] <= now else window
+               for name, window in windows.items()}
+    if not windows and not problem:
         return None
-    out.setdefault("five", None)
-    out.setdefault("week", None)
-    return dict(out, source=source, read_at=read_at)
+    out = {"five": None, "week": None, **windows}
+    if windows:
+        out.update(source=source, read_at=max(window["read_at"] for window in windows.values()))
+        known = any(window["remaining"] is not None for window in windows.values())
+        if not reached or (reached.get("until") or now + 1) <= now or not known:
+            reached = _reached(windows)
+        if reached:
+            out["reached"] = reached
+    if problem:
+        out["problem"] = problem
+    return out
 
 
 def _fresh_limits_file(path, now, ttl):
@@ -2340,90 +2404,90 @@ def _find_rate_limits(value):
     return None
 
 
-def _read_codex_limits(files, budget):
-    for path, _, mtime_ns in files:
-        try:
-            for line in _newest_log_lines(path, CODEX_LIMIT_TAIL_BYTES, budget):
-                if '"rate_limits"' not in line:
-                    continue
-                try:
-                    limits = _find_rate_limits(json.loads(line))
-                except (ValueError, RecursionError):
-                    continue
-                if limits is None:
-                    continue
-                windows = {}
-                for key in ("primary", "secondary"):
-                    window = limits.get(key)
-                    if not isinstance(window, dict):
-                        continue
-                    try:
-                        minutes = int(window.get("window_minutes"))
-                    except (TypeError, ValueError, OverflowError):
-                        continue
-                    if minutes < 1:
-                        continue
-                    name = ("five" if abs(minutes - 300) <= 30 else
-                            "week" if abs(minutes - 10080) <= 360 else
-                            "month" if abs(minutes - 43200) <= 1440 else f"window_{minutes}")
-                    try:
-                        used = float(window.get("used_percent", 0))
-                    except (TypeError, ValueError, OverflowError):
-                        continue
-                    parsed = _limit_window(100 - used, window.get("resets_at"))
-                    if parsed:
-                        parsed["window_minutes"] = minutes
-                        windows[name] = parsed
-                record = _limit_record(windows, mtime_ns / 1e9)
-                if record:
-                    return record
-        except OSError:
+def _codex_windows(limits, camel=False, group=None):
+    """Windows of one limit, and Codex's word that it is cut off, from the app server or a session log."""
+    keys = (("usedPercent", "windowDurationMins", "resetsAt", "rateLimitReachedType") if camel else
+            ("used_percent", "window_minutes", "resets_at", "rate_limit_reached_type"))
+    slug = _slug(group) if group else ""
+    windows = {}
+    for key in ("primary", "secondary"):
+        window = limits.get(key)
+        if not isinstance(window, dict):
             continue
-    return None
+        used, minutes, reset = (window.get(name) for name in keys[:3])
+        if not _number(used) or not _number(minutes) or minutes < 1:
+            continue
+        minutes = int(minutes)
+        name = ("five" if abs(minutes - 300) <= 30 else
+                "week" if abs(minutes - 10080) <= 360 else
+                "month" if abs(minutes - 43200) <= 1440 else f"window_{minutes}")
+        windows[f"{name}_{slug}" if slug else name] = _limit_window(100 - used, reset, minutes, group)
+    return windows, bool(limits.get(keys[3]))
 
 
-CODEX_LIMITS_CACHE_VERSION = 2
+def _codex_blocked(windows):
+    """Codex says no while the numbers may still show a last percent: that window is the empty one."""
+    for name, window in windows.items():
+        if window["remaining"] <= 1 and "group" not in window:
+            windows[name] = dict(window, remaining=0)
+    return _reached({name: window for name, window in windows.items() if "group" not in window}) or {"until": None}
 
 
-def codex_limits(home, cache_dir, now=None, notes=None):
-    now = time.time() if now is None else now
-    root = home / ".codex" / "sessions"
-    budget = _ScanBudget("limits.codex", [] if notes is None else notes)
+def _read_codex_limits(files, budget):
+    """The newest record of the main limit, dated by its own line and not by the file."""
+    best = None
     try:
-        files = heapq.nlargest(5, _iter_recent_files(root, ".jsonl", 0, budget), key=lambda item: item[2])
+        for path, _, mtime_ns in files:
+            try:
+                for line in _newest_log_lines(path, CODEX_LIMIT_TAIL_BYTES, budget):
+                    if '"rate_limits"' not in line:
+                        continue
+                    try:
+                        entry = json.loads(line)
+                        limits = _find_rate_limits(entry)
+                    except (ValueError, RecursionError):
+                        continue
+                    if limits is None or limits.get("limit_id") not in (None, "codex"):
+                        continue
+                    windows, blocked = _codex_windows(limits)
+                    if not windows:
+                        continue
+                    at = _parse_iso_to_epoch(entry.get("timestamp") if isinstance(entry, dict) else None)[0]
+                    at = at or mtime_ns / 1e9
+                    if best is None or at > best["read_at"]:
+                        reached = _codex_blocked(windows) if blocked else None
+                        best = {"windows": windows, "read_at": at, "reached": reached}
+                    break
+            except OSError:
+                continue
     except _ScanExpired:
         budget.notes.append("limits.codex: scan time limit reached")
-        return None
+    return best
+
+
+CODEX_LIMITS_CACHE_VERSION = 3
+
+
+def _codex_log_limits(home, cache_dir, notes):
+    """Fallback for a Codex that does not answer: what its session logs saw last."""
+    budget = _ScanBudget("limits.codex", notes)
+    try:
+        files = heapq.nlargest(5, _iter_recent_files(home / ".codex" / "sessions", ".jsonl", 0, budget),
+                               key=lambda item: item[2])
+    except _ScanExpired:
+        notes.append("limits.codex: scan time limit reached")
+        return {}
+    if not files:
+        return {}
     path = cache_dir / "codex-limits.json"
     cached = _read_cache(path)
-    if not files:
-        if isinstance(cached, dict) and "newest" in cached:
-            _write_json_atomic(path, {})
-        return None
     newest_file, size, mtime_ns = files[0]
     newest = [_cache_key("codex", newest_file), size, mtime_ns]
     if isinstance(cached, dict) and cached.get("version") == CODEX_LIMITS_CACHE_VERSION and cached.get("newest") == newest:
-        data = cached.get("data")
-    else:
-        try:
-            data = _read_codex_limits(files, budget)
-        except _ScanExpired:
-            budget.notes.append("limits.codex: scan time limit reached")
-            return None
-        _write_json_atomic(path, {"version": CODEX_LIMITS_CACHE_VERSION, "newest": newest, "data": data})
-
-    # Apply expiration on every run, including when the session log has not changed.
-    if data:
-        for name, window in list(data.items()):
-            if not isinstance(window, dict):
-                continue
-            reset = window.get("resets_at")
-            if reset is not None and reset < now:
-                expired = _limit_window(100, None)
-                if _number(window.get("window_minutes")):
-                    expired["window_minutes"] = window["window_minutes"]
-                data[name] = expired
-    return data
+        return cached.get("data") or {}
+    data = _read_codex_limits(files, budget)
+    _write_json_atomic(path, {"version": CODEX_LIMITS_CACHE_VERSION, "newest": newest, "data": data})
+    return data or {}
 
 
 OPENCODE_QUOTA_RE = re.compile(r"\bOpenCode Go usage limit reached\b", re.IGNORECASE)
@@ -2813,7 +2877,7 @@ def opencode_usage(cache_dir, now, errors, notes=None, home=None):
     checked_at = cached.get("checked_at")
     windows = _cached_opencode_windows(cached.get("windows"), fetched_at)
     if _number(checked_at) and 0 <= now - checked_at < OPENCODE_USAGE_INTERVAL:
-        return windows if cached.get("ok", True) else None
+        return windows
 
     fresh = None
     try:
@@ -2852,7 +2916,7 @@ def opencode_usage(cache_dir, now, errors, notes=None, home=None):
         "ok": False,
         "windows": cached.get("windows"),
     })
-    return None
+    return windows
 
 
 def opencode_limits(home, now, cache_dir=None, errors=None, notes=None):
@@ -2874,117 +2938,280 @@ def opencode_limits(home, now, cache_dir=None, errors=None, notes=None):
     return log_limits
 
 
-def _parse_agy_limits(payload, read_at):
-    """Normalize the Gemini buckets from the JSON or tab-delimited /usage reply."""
-    if not isinstance(payload, dict):
-        return None
-    windows = {}
+class _Unanswered(Exception):
+    """A question without usable numbers. The text is one of ours and is shown on the card."""
 
-    def record(name, remaining, reset):
-        name = str(name).strip().lower()
-        if name in ("5h", "5 h", "5-hour") or "five hour" in name or "five-hour" in name:
-            key = "five"
-        elif name == "week" or "weekly" in name:
-            key = "week"
-        else:
-            return
+
+class _JobBasicLimits(ctypes.Structure):
+    _fields_ = [("process_time", ctypes.c_int64), ("job_time", ctypes.c_int64), ("flags", ctypes.c_uint32),
+                ("min_set", ctypes.c_size_t), ("max_set", ctypes.c_size_t), ("active", ctypes.c_uint32),
+                ("affinity", ctypes.c_size_t), ("priority", ctypes.c_uint32), ("scheduling", ctypes.c_uint32)]
+
+
+class _JobLimits(ctypes.Structure):
+    _fields_ = [("basic", _JobBasicLimits), ("io", ctypes.c_uint64 * 6), ("memory", ctypes.c_size_t * 4)]
+
+
+class _WindowsJob:
+    """Holds a process and all its children. Closing it ends them, also when the collector itself is ended.
+
+    It refuses no process: Windows Terminal may already have opened a window for a refused one.
+    """
+
+    def __init__(self):
+        self.kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+        self.handle = ctypes.c_void_p(self.kernel32.CreateJobObjectW(None, None))
+        limits = _JobLimits()
+        limits.basic.flags = 0x2000  # KILL_ON_JOB_CLOSE
+        if not self.handle or not self.kernel32.SetInformationJobObject(
+                self.handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+            raise OSError("job object unavailable")
+
+    def adopt(self, proc):
+        """Take in a process that was created suspended, then let it run."""
+        handle = ctypes.c_void_p(int(proc._handle))
+        if not self.kernel32.AssignProcessToJobObject(self.handle, handle) or ctypes.WinDLL("ntdll").NtResumeProcess(handle):
+            raise OSError("job object refused the process")
+
+    def close(self):
+        self.kernel32.TerminateJobObject(self.handle, 1)
+        self.kernel32.CloseHandle(self.handle)
+
+
+def _question_env():
+    env = {key: value for key, value in os.environ.items() if not API_KEY_RE.fullmatch(key)}
+    env[AGY_NO_UPDATE_ENV] = "1"
+    return env
+
+
+def _question(cmd, cwd, requests=(), answer=None, timeout=ASK_TIMEOUT):
+    """Ask a program without a window and end its whole process tree.
+
+    With `answer`, return its first result for a JSON line; otherwise return all output.
+    """
+    deadline = time.monotonic() + timeout
+    lines = Queue()
+    job = _WindowsJob() if IS_WINDOWS else None
+    proc = None
+
+    def read(pipe):
+        size = 0
         try:
-            reset, _ = _parse_any_ts(reset)
-        except (OverflowError, OSError, ValueError):
-            reset = None
-        window = _limit_window(remaining, reset)
-        if window and (key not in windows or window["remaining"] < windows[key]["remaining"]):
-            windows[key] = window
+            with pipe:
+                while size <= MAX_COMMAND_BYTES:
+                    line = pipe.readline(MAX_COMMAND_BYTES)
+                    if not line:
+                        break
+                    size += len(line)
+                    lines.put(line)
+        except (OSError, ValueError):
+            pass
+        lines.put(None)
 
-    command = payload.get("command")
-    data = command.get("data") if isinstance(command, dict) else None
-    groups = data.get("groups") if isinstance(data, dict) else None
-    if isinstance(groups, list):
-        for group in groups:
-            if not isinstance(group, dict) or "gemini" not in str(group.get("name", "")).lower():
-                continue
-            buckets = group.get("buckets")
-            if not isinstance(buckets, list):
-                continue
-            for bucket in buckets:
-                fraction = bucket.get("remaining_fraction") if isinstance(bucket, dict) else None
-                if _number(fraction):
-                    record(bucket.get("window"), fraction * 100, bucket.get("reset_time"))
-    response = payload.get("response")
-    if not windows and isinstance(response, str):
-        for line in response.strip().splitlines():
-            parts = line.split("\t")
-            if len(parts) < 3 or "gemini" not in parts[0].lower():
-                continue
-            pct = re.search(r"(\d+(?:\.\d+)?)\s*%", parts[2])
-            if pct:
-                record(parts[1], float(pct[1]), parts[3].strip() if len(parts) > 3 else None)
-    return _limit_record(windows, read_at, source="cli")
-
-
-def _latest_antigravity_activity(agy_root):
-    """Find the newest mtime among Antigravity conversation databases."""
-    conv_dir = agy_root / "conversations"
-    newest = None
     try:
-        _checked_path(conv_dir, stat.S_ISDIR)
-        with os.scandir(conv_dir) as it:
-            for entry in it:
-                if not entry.name.endswith(".db"):
-                    continue
-                try:
-                    st = entry.stat(follow_symlinks=False)
-                except OSError:
-                    continue
-                if _is_link(st) or not stat.S_ISREG(st.st_mode):
-                    continue
-                if newest is None or st.st_mtime > newest:
-                    newest = st.st_mtime
-    except (FileNotFoundError, OSError):
-        pass
-    return newest
+        proc = subprocess.Popen(
+            cmd, cwd=str(cwd), env=_question_env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, start_new_session=not IS_WINDOWS,
+            creationflags=CREATE_NO_WINDOW | (0x4 if job else 0))  # CREATE_SUSPENDED
+        if job:
+            job.adopt(proc)
+        Thread(target=read, args=(proc.stdout,), daemon=True).start()
+        try:
+            for request in requests:
+                proc.stdin.write((json.dumps(request, separators=(",", ":")) + "\n").encode())
+            proc.stdin.flush()
+            if answer is None:
+                proc.stdin.close()
+        except OSError:
+            pass
+        text = b""
+        while True:
+            try:
+                line = lines.get(timeout=max(0, deadline - time.monotonic()))
+            except Empty:
+                raise subprocess.TimeoutExpired(cmd, timeout) from None
+            if line is None:
+                break
+            if answer is None:
+                text += line
+                continue
+            try:
+                found = answer(json.loads(line))
+            except (ValueError, AttributeError, RecursionError):
+                continue
+            if found is not None:
+                return found
+        if answer is None:
+            return text.decode("utf-8", "replace")
+        raise _Unanswered("no answer")
+    finally:
+        if proc is not None:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                # It ends by itself when its input closes; what is still there afterwards is ended.
+                if proc.returncode is None and sys.exc_info()[0] is None:
+                    proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+        if job:
+            job.close()
+        elif proc is not None:
+            try:
+                os.killpg(proc.pid, 9)
+            except OSError:
+                pass
+        if proc is not None:
+            try:
+                proc.kill()
+                proc.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
 
 
-def _probe_agy_limits(cache_dir, now, errors, agy_root=None):
-    path = cache_dir / "antigravity-quota.json"
-    cached = _read_cache(path)
-    fetched_at = cached.get("fetched_at") if isinstance(cached, dict) else None
-    ttl = agy_cache_ttl_seconds()
+def _slug(name):
+    return "_".join(re.findall(r"[a-z0-9]+", name.lower()))[:40]
 
-    # If agy activity is newer than the cached quota read, treat cache as stale,
-    # but respect a minimum probe interval of AGY_PROBE_COOLDOWN_S (60s).
-    has_recent_probe = _number(fetched_at) and 0 <= now - fetched_at < AGY_PROBE_COOLDOWN_S
-    if has_recent_probe:
-        if "limits" in cached:
-            return cached["limits"]
-        return _parse_agy_limits(cached.get("data"), fetched_at)
 
-    latest_activity = _latest_antigravity_activity(agy_root) if agy_root else None
-    activity_newer = _number(fetched_at) and _number(latest_activity) and latest_activity > fetched_at
-
-    if _number(fetched_at) and 0 <= now - fetched_at < ttl and not activity_newer:
-        if "limits" in cached:
-            return cached["limits"]
-        return _parse_agy_limits(cached.get("data"), fetched_at)
-    if IS_WINDOWS and os.environ.get("HERDR_CONTROL_AGY_PROBE") != "1":
-        return None
-    agy_bin = shutil.which("agy")
-    if not agy_bin:
-        return None
-
-    # Start the cooldown before calling the CLI, even when the probe fails.
-    _write_json_atomic(path, {"fetched_at": now, "limits": None})
+def _reset_time(value):
     try:
-        res = _run([agy_bin, "-p", "/usage", "--output-format", "json"], timeout=AGY_TIMEOUT)
-        if res.returncode != 0:
-            errors.append(f"limits.antigravity: agy exited {res.returncode}")
-            return None
-        limits = _parse_agy_limits(json.loads(res.stdout), now)
-        _write_json_atomic(path, {"fetched_at": now, "limits": limits})
-        return limits
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        errors.append(f"limits.antigravity: {type(exc).__name__}")
+        return _parse_any_ts(value)[0]
+    except (OverflowError, OSError, ValueError):
         return None
+
+
+def _claude_usage_window(item, minutes, group=None):
+    if not isinstance(item, dict):
+        return None
+    used, precise = item.get("utilization"), item.get("utilization_precise")
+    # A blocked account can still read just under 100 in the precise number.
+    if _number(precise) and not (_number(used) and used >= 100):
+        used = precise
+    return _limit_window(100 - used, _reset_time(item.get("resets_at")), minutes, group) if _number(used) else None
+
+
+def _claude_usage_windows(payload):
+    """Normalize the get_usage reply. Only account and model windows survive."""
+    limits = payload.get("rate_limits") if isinstance(payload, dict) else None
+    if not isinstance(limits, dict):
+        return {}
+    windows = {"five": _claude_usage_window(limits.get("five_hour"), 300),
+               "week": _claude_usage_window(limits.get("seven_day"), 10080)}
+    models = limits.get("model_scoped")
+    for row in models if isinstance(models, list) else ():
+        name = row.get("display_name") if isinstance(row, dict) else None
+        slug = _slug(name) if isinstance(name, str) else ""
+        if slug and len(windows) < 2 + MODEL_WINDOWS_MAX:
+            window = _claude_usage_window(row, 10080, name)
+            if window:
+                windows.setdefault(f"week_{slug}", window)
+    return {name: window for name, window in windows.items() if window}
+
+
+def _claude_answer(message):
+    if message.get("type") != "control_response":
+        return None
+    response = message.get("response")
+    if not isinstance(response, dict) or response.get("subtype") != "success":
+        raise _Unanswered("no answer")
+    return response.get("response") or {}
+
+
+def _ask_claude(binary, cwd):
+    payload = _question(
+        [binary, "-p", "--no-session-persistence", "--setting-sources=",
+         "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"],
+        cwd, [CLAUDE_USAGE_REQUEST], _claude_answer)
+    windows = _claude_usage_windows(payload)
+    if not windows:
+        raise _Unanswered("no plan limits for this login")
+    return windows, None
+
+
+def _codex_answer(message):
+    return message if message.get("id") == 2 else None
+
+
+def _ask_codex(binary, cwd):
+    message = _question([binary, "app-server"], cwd, CODEX_USAGE_REQUESTS, _codex_answer)
+    result = message.get("result")
+    if not isinstance(result, dict):
+        raise _Unanswered("not signed in" if SIGN_IN_RE.search(json.dumps(message.get("error"))) else "no answer")
+    return _codex_usage(result)
+
+
+def _codex_usage(result):
+    by_id = result.get("rateLimitsByLimitId")
+    by_id = by_id if isinstance(by_id, dict) else {}
+    main = by_id.get("codex") or result.get("rateLimits")
+    if not isinstance(main, dict):
+        raise _Unanswered("no plan limits for this login")
+    windows, blocked = _codex_windows(main, camel=True)
+    for key, limits in list(by_id.items())[:MODEL_WINDOWS_MAX + 1]:
+        if key != "codex" and isinstance(limits, dict) and limits is not main:
+            for name, window in _codex_windows(limits, camel=True, group=str(limits.get("limitName") or key))[0].items():
+                windows.setdefault(name, window)
+    if not windows:
+        raise _Unanswered("no plan limits for this login")
+    # Codex's own yes or no. Its percentages must not be read as "allowed".
+    blocked = blocked or result.get("ordinaryUsageAllowed") is False
+    return windows, _codex_blocked(windows) if blocked else None
+
+
+def _agy_version(binary):
+    """Read the version from the program file. Starting an old agy, even for this, can open its updater's window."""
+    try:
+        with open(binary, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            at = data.find(b"\xff Go buildinf:")
+            found = re.search(rb"(\d+)\.(\d+)\.(\d+)", data[at:at + 16384]) if at >= 0 else None
+    except (OSError, ValueError):
+        return None
+    return tuple(map(int, found.groups())) if found else None
+
+
+def _ask_agy(binary, cwd):
+    if IS_WINDOWS:
+        version = _agy_version(binary)
+        if version is None:
+            raise _Unanswered("version unknown, not asked")
+        if version < AGY_MIN_VERSION_WINDOWS:
+            raise _Unanswered("update Antigravity to see its limits")
+    text = _question([binary, "usage", "--json"], cwd)
+    try:
+        windows = _agy_windows(json.loads(text))
+    except (ValueError, RecursionError):
+        windows = {}
+    if not windows:
+        raise _Unanswered("not signed in" if SIGN_IN_RE.search(text) else "no answer")
+    return windows, None
+
+
+def _agy_windows(payload):
+    """Both model groups: Gemini as five/week, the others with their name in the key."""
+    try:
+        groups = payload["command"]["data"]["groups"]
+    except (KeyError, TypeError):
+        return {}
+    windows = {}
+    for group in groups if isinstance(groups, list) else ():
+        if not isinstance(group, dict) or not isinstance(group.get("buckets"), list):
+            continue
+        name = re.sub(r"\s+models$", "", str(group.get("name") or ""), flags=re.IGNORECASE)
+        slug = _slug(name)
+        for bucket in group["buckets"]:
+            kind = {"5h": ("five", 300), "weekly": ("week", 10080)}.get(
+                bucket.get("window") if isinstance(bucket, dict) else None)
+            fraction = bucket.get("remaining_fraction") if kind else None
+            if slug and _number(fraction):
+                windows[kind[0] if slug == "gemini" else f"{kind[0]}_{slug}"] = _limit_window(
+                    fraction * 100, _reset_time(bucket.get("reset_time")), kind[1], name)
+    return windows
+
+
+ASK_PROGRAMS = {"claude": ("claude", _ask_claude), "codex": ("codex", _ask_codex), "antigravity": ("agy", _ask_agy)}
 
 
 def _command_search_path(home=None):
@@ -2998,190 +3225,115 @@ def _command_search_path(home=None):
     )
 
 
-def _find_claude_command(home=None):
-    return shutil.which("claude", path=_command_search_path(home))
+def _find_program(command, home=None):
+    return shutil.which(command, path=_command_search_path(home))
 
 
-def _claude_usage_window(item, minutes=None):
-    if not isinstance(item, dict):
-        return None
-    used = item.get("utilization_precise")
-    if not _number(used):
-        used = item.get("utilization")
-    if not _number(used):
-        return None
-    reset = item.get("resets_at")
+def _take_lock(path):
+    """One question at a time per program, also between two Herdr windows."""
     try:
-        reset, _ = _parse_any_ts(reset)
-    except (OverflowError, OSError, ValueError):
-        reset = None
-    window = _limit_window(100 - used, reset)
-    if window and minutes is not None:
-        window["window_minutes"] = minutes
-    return window
-
-
-def _claude_model_slug(display_name):
-    return "_".join(re.findall(r"[a-z0-9]+", display_name.lower()))
-
-
-def _claude_usage_windows(payload):
-    """Normalize the get_usage reply. Only account and model windows survive."""
-    if not isinstance(payload, dict):
-        return {}
-    limits = payload.get("rate_limits")
-    if not isinstance(limits, dict):
-        return {}
-    windows = {}
-    for key, api_name, minutes in (
-        ("five", "five_hour", 300),
-        ("week", "seven_day", 10080),
-    ):
-        window = _claude_usage_window(limits.get(api_name), minutes)
-        if window:
-            windows[key] = window
-
-    models = limits.get("model_scoped")
-    if isinstance(models, list):
-        count = 0
-        for row in models:
-            if count >= CLAUDE_USAGE_MAX_MODELS:
-                break
-            if not isinstance(row, dict):
-                continue
-            name = row.get("display_name")
-            if not isinstance(name, str):
-                continue
-            name = name.strip()
-            slug = _claude_model_slug(name)
-            if not slug:
-                continue
-            window = _claude_usage_window(row, CLAUDE_USAGE_MODEL_WINDOW_MINUTES)
-            if not window:
-                continue
-            key = f"week_{slug}"
-            if key in windows:
-                continue
-            window["label"] = f"{name[:24].strip()} week"
-            windows[key] = window
-            count += 1
-    return windows
-
-
-def _parse_claude_usage_output(text):
-    """Pick the first successful control_response line; ignore malformed lines."""
-    if not isinstance(text, str):
-        return None
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or "control_response" not in line:
-            continue
+        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        return True
+    except FileExistsError:
         try:
-            obj = json.loads(line)
-        except (ValueError, RecursionError):
-            continue
-        if not isinstance(obj, dict) or obj.get("type") != "control_response":
-            continue
-        response = obj.get("response")
-        if not isinstance(response, dict) or response.get("subtype") != "success":
-            continue
-        payload = response.get("response")
-        if not isinstance(payload, dict):
-            payload = response
-        return _claude_usage_windows(payload)
-    return None
+            if abs(time.time() - path.stat().st_mtime) > ASK_LOCK_STALE:
+                path.unlink()  # its owner was ended; the next run asks
+        except OSError:
+            pass
+    except OSError:
+        pass
+    return False
 
 
-def _probe_claude_usage(cache_dir, now, errors, home=None):
-    if os.environ.get(CLAUDE_USAGE_PROBE_ENV, "").strip().lower() == "0":
-        return None
-    path = cache_dir / "claude-usage.json"
-    cached = _read_cache(path)
-    fetched_at = cached.get("fetched_at") if isinstance(cached, dict) else None
-    if _number(fetched_at) and 0 <= now - fetched_at < CLAUDE_USAGE_INTERVAL:
-        return _limit_record(cached.get("windows"), fetched_at, source="cli")
-    claude_bin = _find_claude_command(home)
-    if not claude_bin:
-        return None
+def _asked_limits(provider, cache_dir, now, errors, home=None, fresh=False):
+    """The program's last good answer and its own time. Asks again when that is due."""
+    command, ask = ASK_PROGRAMS[provider]
+    binary = _find_program(command, home)
+    if not binary or os.environ.get(f"HERDR_CONTROL_{command.upper()}_PROBE", "").strip() == "0":
+        return {}
+    path = cache_dir / ASK_CACHE_FILES[provider]
 
-    # Start the cooldown before calling the CLI, even when the probe fails.
-    _write_json_atomic(path, {"fetched_at": now, "windows": None})
-    try:
-        res = _run(
-            [claude_bin, "-p", "--no-session-persistence", "--setting-sources=",
-             "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"],
-            timeout=CLAUDE_USAGE_TIMEOUT,
-            input_text=CLAUDE_USAGE_REQUEST,
-            cwd=str(cache_dir),
-        )
-        if res.returncode != 0:
-            errors.append(f"limits.claude: claude exited {res.returncode}")
-            return None
-        windows = _parse_claude_usage_output(res.stdout)
-        _write_json_atomic(path, {"fetched_at": now, "windows": windows or None})
-        return _limit_record(windows, now, source="cli")
-    except Exception as exc:
-        errors.append(_short_err("limits.claude", exc))
-        return None
+    def load():
+        cached = _read_cache(path)
+        cached = cached if isinstance(cached, dict) and cached.get("version") == ASK_CACHE_VERSION else {}
+        asked_at = cached.get("asked_at")
+        age = now - asked_at if _number(asked_at) else -1
+        return cached, not 0 <= age < (ASK_FRESH_INTERVAL if fresh else ASK_INTERVAL)
 
-
-def _merge_claude_limits(file_record, probe_record):
-    """Keep per-window newest source; model windows only exist in the probe."""
-    records = [record for record in (file_record, probe_record) if record]
-    if not records:
-        return None
-    if len(records) == 1:
-        return records[0]
-    merged = {}
-    keys = {
-        key
-        for record in records
-        for key, window in record.items()
-        if key not in ("source", "read_at") and isinstance(window, dict)
-    }
-    for key in keys:
-        chosen, chosen_at = None, 0
-        for record in (file_record, probe_record):
-            window = record.get(key) if record else None
-            if not isinstance(window, dict):
-                continue
-            at = record.get("read_at")
-            at = at if _number(at) else 0
-            if chosen is None or at > chosen_at:
-                chosen, chosen_at = window, at
-        if chosen is not None:
-            merged[key] = chosen
-    read_at = max(
-        record.get("read_at") if _number(record.get("read_at")) else 0
-        for record in records
-    )
-    return _limit_record(merged, read_at, source="cli")
+    cached, due = load()
+    lock = path.with_suffix(".lock")
+    if due:
+        try:
+            _make_cache_dir(cache_dir)
+        except OSError:
+            return cached
+        if _take_lock(lock):
+            try:
+                cached, due = load()
+                if due:
+                    # Written first: a question that is cut off counts as asked too.
+                    cached = dict(cached, version=ASK_CACHE_VERSION, asked_at=now, problem="no answer")
+                    _write_json_atomic(path, cached)
+                    try:
+                        windows, reached = ask(binary, cache_dir)
+                        cached.update(windows=windows, reached=reached, read_at=now, problem=None)
+                    except _Unanswered as exc:
+                        cached["problem"] = str(exc)
+                    except Exception as exc:
+                        errors.append(f"limits.{provider}: {type(exc).__name__}")
+                    _write_json_atomic(path, cached)
+            finally:
+                try:
+                    lock.unlink()
+                except OSError:
+                    pass
+    return cached
 
 
-def collect_limits(cache_dir, errors, home=None, now=None, *, notes=None):
+def _program_limits(provider, cache_dir, now, errors, notes, home, fresh):
+    asked = _asked_limits(provider, cache_dir, now, errors, home, fresh)
+    windows = _limit_windows(asked.get("windows"), asked.get("read_at"))
+    reached, problem, source = asked.get("reached"), asked.get("problem"), "cli"
+    # Second sources. Claude's plugin file is live; the others count only while the program gives no answer.
+    other, at = None, None
+    if provider == "claude":
+        data = _fresh_limits_file(home / ".claude" / "limits-claude.json", now, 6 * 3600)
+        if data:
+            other, at = data.get("claude"), data["at"]
+    elif problem or not windows:
+        if provider == "codex":
+            data = _codex_log_limits(home, cache_dir, notes)
+            other, at = data.get("windows"), data.get("read_at")
+            if other and at > (asked.get("read_at") or 0):
+                reached = data.get("reached")
+        else:
+            data = _fresh_limits_file(home / ".claude" / "limits.json", now, 3600)
+            if data and isinstance(data.get("agy"), dict) and isinstance(data["agy"].get("gemini"), dict):
+                at = data["at"]
+                other = {name: dict(window, group="Gemini")
+                         for name, window in data["agy"]["gemini"].items() if isinstance(window, dict)}
+    other = _limit_windows(other, at)
+    if other:
+        source = "cli" if windows else "log" if provider == "codex" else "file"
+        windows = _merge_windows(windows, other)
+    return _limit_record(windows, now, source, reached, problem)
+
+
+def collect_limits(cache_dir, errors, home=None, now=None, *, notes=None, fresh=False):
     home = Path.home() if home is None else home
     now = time.time() if now is None else now
-    claude_dir = home / ".claude"
-    claude_file = _fresh_limits_file(claude_dir / "limits-claude.json", now, 6 * 3600)
-    claude_file_record = (
-        _limit_record(claude_file.get("claude"), claude_file["at"]) if claude_file else None
-    )
-    claude = _merge_claude_limits(
-        claude_file_record,
-        _probe_claude_usage(cache_dir, now, errors, home=home),
-    )
-    agy = _fresh_limits_file(claude_dir / "limits.json", now, 3600)
-    if agy is None:
-        antigravity = _probe_agy_limits(cache_dir, now, errors, agy_root=home / ".gemini" / "antigravity-cli")
-    else:
-        groups = agy.get("agy")
-        antigravity = _limit_record(groups.get("gemini"), agy["at"]) if isinstance(groups, dict) else None
-    return {
-        "claude": claude,
-        "codex": codex_limits(home, cache_dir, now, notes),
-        "antigravity": antigravity,
-        "opencode": opencode_limits(home, now, cache_dir, errors, notes),
-    }
+    notes = [] if notes is None else notes
+    out = dict.fromkeys(LIMIT_PROVIDERS)
+    with ThreadPoolExecutor(max_workers=len(ASK_PROGRAMS)) as pool:
+        futures = {name: pool.submit(_program_limits, name, cache_dir, now, errors, notes, home, fresh)
+                   for name in ASK_PROGRAMS}
+        out["opencode"] = opencode_limits(home, now, cache_dir, errors, notes)
+        for name, future in futures.items():
+            try:
+                out[name] = future.result()
+            except Exception as exc:
+                errors.append(f"limits.{name}: {type(exc).__name__}")
+    return out
 
 
 def collect_installed(errors, home=None):
@@ -3743,10 +3895,35 @@ def main():
     parser = argparse.ArgumentParser(description="Herdr Control system and agent collector")
     parser.add_argument("--light", action="store_true", help="Collect only system, ports, and network")
     parser.add_argument("--remote", action="store_true", help="Collect host metrics for a Herdr peer")
+    parser.add_argument("--limits", action="store_true", help="Ask the programs for their limits now, and nothing else")
+    parser.add_argument("--agy-version", action="store_true", help="Print Antigravity's version without starting it")
     args = parser.parse_args()
+
+    if args.agy_version:
+        version = _agy_version(_find_program("agy") or "")
+        if version:
+            print(".".join(map(str, version)))
+        return 0 if version else 1
+
+    # A run that hangs ends itself; on Windows its job objects end the programs it asked.
+    watchdog = Timer(RUN_DEADLINE, os._exit, (1,))
+    watchdog.daemon = True
+    watchdog.start()
 
     errors, notes = [], []
     cache_dir = _get_cache_dir()
+
+    if args.limits:
+        out = {
+            "version": 1,
+            "generated_at": _now_iso(),
+            "limits": collect_limits(cache_dir, errors, notes=notes, fresh=True),
+            "installed": collect_installed(errors),
+            "errors": errors,
+            "notes": notes,
+        }
+        sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
+        return 0
 
     system_data = collect_system(errors)
 

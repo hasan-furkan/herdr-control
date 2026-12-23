@@ -17,7 +17,8 @@ const counter = (value) => boundedNumber(value);
 const integer = (value) => Number.isSafeInteger(value) ? value : undefined;
 const portNumber = (value) => Number.isInteger(value) && value > 0 && value <= 65535 ? value : undefined;
 const percent = (value) => boundedNumber(value, 100);
-const displayPercent = (value) => Math.max(0, Math.min(100, Math.round(value)));
+// What is left never reads 0 while something is left.
+const displayPercent = (value) => value <= 0 ? 0 : Math.max(1, Math.min(100, Math.round(value)));
 const boolean = (value) => typeof value === "boolean" ? value : undefined;
 const oneOf = (...values) => (value) => values.includes(value) ? value : undefined;
 const dateString = (value) =>
@@ -56,19 +57,30 @@ const peerFields = { name: boundedString, ip: boundedString, os: boundedString }
 const sshHosts = arrayOf(objectOf({ alias: boundedString, hostname: boundedString }, ["alias", "hostname"]));
 const provider = oneOf("claude", "codex", "opencode", "antigravity");
 const windowLabel = (value) => typeof value === "string" && value.length <= 32 ? value : undefined;
-const limitWindow = objectOf({ remaining: percent, resets_at: counter, label: windowLabel }, ["remaining"]);
+// null: the window was reset and nobody has asked since.
+const remainingPercent = (value) => value === null ? null : percent(value);
+const windowFields = {
+  remaining: remainingPercent, resets_at: counter, window_minutes: counter, read_at: counter,
+  label: windowLabel, group: windowLabel,
+};
 const providerLimit = (value) => {
   if (!record(value)) return undefined;
   const clean = {};
   for (const [key, item] of Object.entries(value)) {
     if (key === "read_at") { clean.read_at = counter(item); continue; }
+    if (key === "problem") {
+      if (boundedString(item)) clean.problem = item.slice(0, 64);
+      continue;
+    }
+    if (key === "reached") {
+      if (record(item)) clean.reached = { until: counter(item.until) ?? null };
+      continue;
+    }
     if (!/^[a-z][a-z0-9_]{0,63}$/.test(key) || !record(item)) continue;
-    const win = objectOf({
-      remaining: percent, resets_at: counter, window_minutes: counter, label: windowLabel,
-    }, ["remaining"])(item);
+    const win = objectOf(windowFields, ["remaining"])(item);
     if (win) clean[key] = win;
   }
-  return Object.keys(clean).some((key) => key !== "read_at") ? clean : undefined;
+  return Object.keys(clean).some((key) => key !== "read_at" && key !== "reached") ? clean : undefined;
 };
 const opencodeWindow = oneOf("5-hour", "weekly", "monthly");
 const opencodeWindowStatus = oneOf("ok", "rate-limited");
@@ -190,6 +202,38 @@ export function validateCollectorResult(value, { remote = false } = {}) {
   return Object.keys(sections).length > 0 || errors?.length > 0 || notes?.length > 0 ? clean : null;
 }
 
+/** A regular run that started before a "Refresh" must not bring the older numbers back. */
+export function keepNewerLimits(previous, next) {
+  if (!next?.limits || !previous?.limits) return next;
+  const limits = { ...next.limits };
+  for (const [id, old] of Object.entries(previous.limits)) {
+    if (limits[id] && (old?.read_at ?? 0) > (limits[id].read_at ?? 0)) limits[id] = old;
+  }
+  return { ...next, limits };
+}
+
+/** One run per key. A run that shows no sign of life for `staleMs` is given up, so it cannot block the next. */
+export function createRunGuard(staleMs, now = Date.now) {
+  const runs = new Map();
+  let count = 0;
+  const alive = (key, id) => runs.get(key)?.id === id;
+  return {
+    start(key) {
+      const current = runs.get(key);
+      if (current && Math.abs(now() - current.at) < staleMs) return null;
+      runs.set(key, { id: ++count, at: now() });
+      return count;
+    },
+    /** False when the run was given up; its result no longer counts. */
+    touch(key, id) {
+      if (!alive(key, id)) return false;
+      runs.get(key).at = now();
+      return true;
+    },
+    end(key, id) { if (alive(key, id)) runs.delete(key); },
+  };
+}
+
 export const SCREENS = ["overview", "spaces", "machines", "ports", "agents", "images", "approvals"];
 
 export const SCREEN_TITLES = {
@@ -285,10 +329,15 @@ const USAGE_PROVIDERS = [
   { id: "opencode", label: "OpenCode" },
 ];
 
+/** Older numbers say how old they are. */
+const LIMIT_OLD_S = 15 * 60;
+/** Percent left from which a limit counts as scarce. */
+const LIMIT_SCARCE = 25;
+
 export function formatStaleAge(readAtS, nowS) {
   if (!Number.isFinite(readAtS) || !Number.isFinite(nowS)) return null;
   const diffS = Math.max(0, nowS - readAtS);
-  if (diffS <= 10 * 60) return null;
+  if (diffS <= LIMIT_OLD_S) return null;
   const minutes = Math.floor(diffS / 60);
   if (minutes < 60) return `${minutes}m ago`;
   const hours = Math.floor(minutes / 60);
@@ -391,7 +440,7 @@ export function buildUsageRows(entries, now = new Date()) {
     const installed = entries.some((entry) => entry?.result?.installed?.[installedKey] === true);
     const installationKnown = entries.some((entry) => entry?.result?.installed && Object.hasOwn(entry.result.installed, installedKey));
     if (installationKnown && !installed) return [];
-    let hint = null;
+    let problem = null;
     let limits = null;
     let limitNotice = null;
     let logReached = null;
@@ -411,44 +460,50 @@ export function buildUsageRows(entries, now = new Date()) {
     } else {
       for (const entry of entries) {
         const candidate = entry?.result?.limits?.[id];
-        if (!candidate || !Object.values(candidate).some((window) => Number.isFinite(window?.remaining))) continue;
+        if (candidate?.problem) problem ??= candidate.problem;
+        if (!candidate || !Object.values(candidate).some((window) => window?.remaining !== undefined)) continue;
         if (!limits || (candidate.read_at ?? 0) > (limits.read_at ?? 0)) limits = candidate;
       }
     }
-    if (id === "claude" && installed) {
-      const at = limits?.read_at;
-      if (!Number.isFinite(at) || nowS - at > 6 * 3600) hint = "Open a Claude session";
-    }
     const tokens = providers.get(id);
     if (!installed && !limits && !tokens && !limitNotice) return [];
+    // Between two runs a window can be reset: its number is unknown then, not full.
+    const isOver = (window) => Number.isFinite(window.resets_at) && window.resets_at <= nowS;
     const hasLabel = (value) => typeof value?.label === "string" && value.label.length > 0;
     const labelOf = (key, value) => hasLabel(value)
       ? value.label
-      : id === "opencode" && key === "month" ? "month" : codexWindowLabel(value.window_minutes, key);
+      : value?.group ? `${value.group} ${kindOf(key, value)}` : kindOf(key, value);
+    const kindOf = (key, value) => id === "opencode" && key === "month" ? "month" : codexWindowLabel(value.window_minutes, key);
     const windows = Object.entries(limits ?? {})
-      .filter(([key, value]) => key !== "read_at" && Number.isFinite(value?.remaining))
+      .filter(([, value]) => value?.remaining !== undefined)
       .sort(([aKey, aValue], [bKey, bValue]) => {
         const priority = (key, value) => {
-          const label = labelOf(key, value);
-          if (label === "5h") return 0;
-          if (label === "week") return 1;
-          return hasLabel(value) ? 2 : 3;
+          const kind = kindOf(key, value);
+          if (hasLabel(value) || isSeparate(key, value)) return kind === "5h" ? 2 : 3;
+          return kind === "5h" ? 0 : kind === "week" ? 1 : 4;
         };
         return priority(aKey, aValue) - priority(bKey, bValue);
       })
       .map(([key, value]) => ({
         key,
         label: labelOf(key, value),
-        remaining: displayPercent(value.remaining),
+        name: limitName(kindOf(key, value), value),
+        short: shortLimitName(key, kindOf(key, value), value),
+        separate: isSeparate(key, value),
+        remaining: value.remaining === null || isOver(value) ? null : displayPercent(value.remaining),
         resets_at: value.resets_at,
+        read_at: value.read_at ?? limits.read_at,
         countdown: formatResetCountdown(value.resets_at, nowS),
         ...(value.status ? { status: value.status } : {}),
       }));
+    // The limit the log names, unless the API names one itself.
+    let reachedKey = null;
     if (id === "opencode") {
-      const limited = windows.find((window) => window.status === "rate-limited");
+      const limited = windows.find((window) => window.status === "rate-limited" && window.remaining !== null);
       if (limited) {
         limitNotice = `${limited.label} limit reached${limited.countdown !== "—" ? ` · resets in ${limited.countdown}` : ""}`;
       } else if (logReached) {
+        reachedKey = { "5-hour": "five", weekly: "week", monthly: "month" }[logReached.window];
         const resetDate = new Date(logReached.resets_at * 1000);
         limitNotice = `${logReached.window} limit reached · resets ${MONTHS_SHORT[resetDate.getMonth()]} ${resetDate.getDate()}`;
       }
@@ -457,6 +512,9 @@ export function buildUsageRows(entries, now = new Date()) {
     const weekWindow = windows.find((window) => window.key === "week");
     const countdown = fiveWindow?.countdown ?? "—";
     const staleAge = formatStaleAge(limits?.read_at, nowS);
+    const until = limits?.reached?.until;
+    const reached = id !== "opencode" && limits?.reached && !(until <= nowS && until !== null)
+      ? { until: until ?? null } : null;
     const goSpend = id === "opencode" ? estimateOpenCodeGoSpend(entries, now) : null;
     return [{
       id,
@@ -468,8 +526,10 @@ export function buildUsageRows(entries, now = new Date()) {
       tokens: formatTokens(tokens?.tokens, { estimated: tokens?.estimated }),
       ...(goSpend ? { goSpend } : {}),
       ...(staleAge ? { staleAge } : {}),
-      ...(hint ? { hint } : {}),
+      ...(reached ? { reached } : {}),
+      ...(problem ? { problem } : {}),
       ...(limitNotice ? { limitNotice } : {}),
+      ...(reachedKey ? { reachedKey } : {}),
     }];
   });
 }
@@ -496,27 +556,181 @@ function codexWindowLabel(minutes, fallback) {
   return `${minutes}m`;
 }
 
-export function summarizeUsageCard(rows, { compact = false } = {}) {
-  const reached = rows.find((row) => row.limitNotice);
-  if (reached) return compact ? "Limit reached" : `${reached.label} · ${reached.limitNotice}`;
-  const lowest = rows.reduce((min, row) =>
-    Number.isFinite(row.five) && (!min || row.five < min.five) ? row : min, null);
-  if (lowest) return compact ? `5h ${lowest.five}%` : `${lowest.label} · 5h ${lowest.five}%`;
-  const withTokens = rows.filter((row) => row.tokens !== "—");
-  if (withTokens.length === 1) {
-    const { label, tokens } = withTokens[0];
-    return compact ? tokens : `${label} · ${tokens}`;
+function limitName(kind, { group, label }) {
+  if (label) return label;
+  const name = { "5h": "5 hours", week: "Week", "30d": "Month", month: "Month" }[kind] ?? kind;
+  return group ? `${name}, ${group}` : name;
+}
+
+/** "back in 3h 20m", and for a used up limit also the time on the clock. */
+function comesBack(resetsAt, nowS, { clock = false } = {}) {
+  const countdown = formatResetCountdown(resetsAt, nowS);
+  if (countdown === "—") return null;
+  if (!clock) return `back in ${countdown}`;
+  const at = new Date(resetsAt * 1000);
+  const day = resetsAt - nowS < 86400 ? ""
+    : resetsAt - nowS < 7 * 86400 ? `${WEEKDAYS[at.getDay()].slice(0, 3)} ` : `${MONTHS_SHORT[at.getMonth()]} ${at.getDate()} `;
+  const time = `${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")}`;
+  return `back in ${countdown} (${day}${time})`;
+}
+
+const limitTone = (remaining) =>
+  remaining === null ? "unknown" : remaining <= 0 ? "out" : remaining <= LIMIT_SCARCE ? "scarce" : "ok";
+
+/** A limit of one model or model group, not of the whole program. */
+const isSeparate = (key, value) => Boolean(value.group) && key !== "five" && key !== "week";
+
+/** The week of a single model, by the collector's key; without a name it could not be told from the main week. */
+const isModelWeek = ({ key, short }) => key.startsWith("week_") && short !== "week";
+
+/** The few letters a limit has in the closed card: "5h", "week", "month", "Fable", "Cl/GPT". */
+function shortLimitName(key, kind, value) {
+  if (value.label) return value.label.replace(/ (week|5h)$/, "");
+  if (!isSeparate(key, value)) return kind === "30d" ? "month" : kind;
+  const parts = value.group.split(/ and /i);
+  if (parts.length > 1) return parts.map((part, i) => i < parts.length - 1 ? part.slice(0, 2) : part).join("/");
+  return value.group.length > 8 ? value.group.split(/[\s-]/).at(-1) : value.group;
+}
+
+const usageRow = (key, label, remaining, name = label) =>
+  ({ key, label, name, remaining, tone: limitTone(remaining), value: remaining === null ? "—" : `${remaining}%` });
+
+/**
+ * The closed card of one program. `rows`: 5h and week, and at most one further limit, the tightest that
+ * is scarce or, for Claude, the week of a single model.
+ * `line`: its tightest limit alone, for a low window.
+ */
+function closedUsageRows(row) {
+  const names = { five: "5h", week: "week", month: "month" };
+  const all = (row.windows ?? []).map((window) => ({
+    ...usageRow(window.key, window.short, effectiveRemaining(window), window.separate ? window.name : window.short),
+    separate: window.separate,
+    always: row.id === "claude" && isModelWeek(window),
+  }));
+  if (all.length === 0) all.push(usageRow("five", names.five, null), usageRow("week", names.week, null));
+  if (row.reachedKey) {
+    const reached = usageRow(row.reachedKey, names[row.reachedKey], 0);
+    const at = all.findIndex(({ key }) => key === row.reachedKey);
+    if (at < 0) all.push(reached);
+    else all[at] = reached;
   }
-  return rows.length ? (compact ? String(rows.length) : countLabel(rows.length, "provider")) : "—";
+  const tightestOf = (items) => items.reduce((min, item) =>
+    !min || (item.remaining ?? 101) < (min.remaining ?? 101) ? item : min, null);
+  const main = ["five", "week"].flatMap((key) => all.filter((item) => item.key === key));
+  // The program is cut off and does not say by which limit.
+  const cutOff = row.reached && !all.some((item) => item.tone === "out" && !item.separate)
+    ? { ...usageRow("reached", "used up", 0), value: "" } : null;
+  const further = cutOff ?? tightestOf(all.filter((item) =>
+    !main.includes(item) && (main.length === 0 || item.always || item.tone === "scarce" || item.tone === "out")));
+  return {
+    rows: [...main, ...(further ? [further] : [])],
+    line: cutOff ?? tightestOf(all),
+  };
+}
+
+const effectiveRemaining = (window) =>
+  window.status === "rate-limited" && window.remaining !== null ? 0 : window.remaining;
+
+/** The Usage card: the rows of each program for the closed card, and every limit for the sheet. */
+export function buildUsageCard(rows, now = new Date()) {
+  const nowS = now.getTime() / 1000;
+  return rows.map((row) => {
+    const limits = (row.windows ?? []).map((window) => {
+      const remaining = effectiveRemaining(window);
+      const tone = limitTone(remaining);
+      const age = formatStaleAge(window.read_at, nowS);
+      return {
+        key: window.key,
+        name: window.name,
+        remaining,
+        tone,
+        left: tone === "unknown" ? "unknown" : tone === "out" ? "used up" : `${remaining}% left`,
+        detail: [
+          tone === "unknown" ? "was reset, not asked since" : comesBack(window.resets_at, nowS, { clock: tone === "out" }),
+          age ? `read ${age}` : null,
+        ].filter(Boolean).join(" · "),
+      };
+    });
+    const back = row.reached ? comesBack(row.reached.until, nowS, { clock: true }) : null;
+    return {
+      id: row.id,
+      label: row.label,
+      ...closedUsageRows(row),
+      notice: row.limitNotice ?? (row.reached ? `Used up${back ? `, ${back}` : ""}` : null),
+      problem: row.problem ? row.problem[0].toUpperCase() + row.problem.slice(1) : null,
+      limits,
+      today: [`${row.tokens} today`, row.goSpend?.label].filter(Boolean).join(" · "),
+    };
+  });
+}
+
+/** The closed card in words, one line per program: the same rows it draws, further limits by their full name. */
+export function describeUsage(card) {
+  return card.map((item) => [
+    item.label,
+    ...item.rows.map(({ name, value }) => [name, value].filter(Boolean).join(" ")),
+    item.problem,
+  ].filter(Boolean).join(" · ")).join("\n");
+}
+
+/** The program that runs out first, for a sidebar with room for one line. */
+export function tightestProgram(card) {
+  return card.reduce((min, item) =>
+    !min || (item.line.remaining ?? 101) < (min.line.remaining ?? 101) ? item : min, null);
+}
+
+/** The closed card is drawn from these numbers, so its height is known before it is on screen. */
+export const USAGE_CARD_METRICS = {
+  paddingY: 8, borderWidth: 1, textHeight: 16, rowGap: 2, programGap: 9, lineGap: 4,
+  rail: { barHeight: 3, barGap: 2, rowGap: 4, programGap: 9 },
+};
+
+/** In the narrow rail a longer name stands above its percent. */
+const railLabel = (label) => ({ week: "wk", month: "mo" })[label] ?? label;
+const railStacked = ({ label, value }) => railLabel(label).length > 2 && value !== "";
+
+function usageCardHeight(programs, gap, narrow) {
+  const { paddingY, borderWidth, textHeight, rowGap, rail } = USAGE_CARD_METRICS;
+  const sum = (numbers) => numbers.reduce((total, number) => total + number, 0);
+  const heights = programs.map(({ rows }) => narrow
+    ? textHeight + sum(rows.map((row) =>
+        rail.rowGap + textHeight * (row.stacked ? 2 : 1) + rail.barGap + rail.barHeight))
+    : rows.length * textHeight + (rows.length - 1) * rowGap);
+  return 2 * (paddingY + borderWidth) + sum(heights) + Math.max(0, programs.length - 1) * gap;
+}
+
+/**
+ * The fullest closed card that fits into `available` px: every program with its rows, every program with
+ * its tightest limit, or only the program that runs out first.
+ */
+export function fitUsageCard(card, available, { narrow = false } = {}) {
+  if (card.length === 0) return null;
+  const { programGap, lineGap, rail } = USAGE_CARD_METRICS;
+  const build = (form, items, gap) => {
+    const programs = items.map(({ id, label, rows, line }) => ({
+      id, label,
+      rows: (form === "rows" ? rows : [line]).map((row) =>
+        narrow ? { ...row, label: railLabel(row.label), stacked: railStacked(row) } : row),
+    }));
+    return { form, programs, gap, height: usageCardHeight(programs, gap, narrow) };
+  };
+  const full = build("rows", card, narrow ? rail.programGap : programGap);
+  if (full.height <= available) return full;
+  const lines = build("lines", card, narrow ? rail.programGap : lineGap);
+  if (lines.height <= available) return lines;
+  return build("one", [tightestProgram(card)], 0);
+}
+
+/** Height left for the Usage card; 0 until every fixed part has been measured. */
+export function usageCardRoom({ height, fixedHeights, listHeight = 0 }) {
+  if (![height, ...fixedHeights].every(Number.isFinite)) return 0;
+  return Math.max(0, height - listHeight - fixedHeights.reduce((sum, part) => sum + part, 0));
 }
 
 export function sidebarLayout(height) {
   // Until GPUI reports a size, use the layout that fits the smaller viewport.
   const available = Number.isFinite(height) && height > 0 ? height : 0;
-  return {
-    usageCollapsed: available < 900,
-    tailnetCompact: available < 700,
-  };
+  return { tailnetCompact: available < 700 };
 }
 
 export const SIDEBAR_TERMINAL_METRICS = {
@@ -533,15 +747,29 @@ export function sidebarListBudget({ height, headerHeight, footerHeight, controls
   return { listHeight: Math.max(minListHeight, remaining), scroll: remaining < minListHeight };
 }
 
+/** What the terminal list keeps while the Usage card is still more than one line: a space with two terminals. */
+export function sidebarListReserve(spaces) {
+  const { headerHeight, tabHeight, tabGap, groupGap, moreHeight } = SIDEBAR_TERMINAL_METRICS;
+  const { totalTabs, fullHeight } = terminalGroups(spaces);
+  if (totalTabs === 0) return tabHeight;
+  return Math.min(fullHeight, headerHeight + groupGap + 2 * (tabHeight + tabGap) + moreHeight);
+}
+
+function terminalGroups(spaces) {
+  const { headerHeight, tabHeight, tabGap, groupGap } = SIDEBAR_TERMINAL_METRICS;
+  const groups = (spaces ?? []).filter((space) => space?.tabs?.length)
+    .map((space) => ({ space, tabs: space.tabs }));
+  const totalTabs = groups.reduce((sum, { tabs }) => sum + tabs.length, 0);
+  const fullHeight = groups.length * headerHeight + totalTabs * (tabHeight + tabGap)
+    + Math.max(0, groups.length - 1) * groupGap;
+  return { groups, totalTabs, fullHeight };
+}
+
 export function sidebarTerminalPreview(spaces, height) {
   const { headerHeight, tabHeight, tabGap, groupGap, moreHeight } = SIDEBAR_TERMINAL_METRICS;
   const available = Number.isFinite(height) ? height : moreHeight;
   const tabPitch = tabHeight + tabGap;
-  const groups = (spaces ?? []).filter((space) => space?.tabs?.length)
-    .map((space) => ({ space, tabs: space.tabs }));
-  const totalTabs = groups.reduce((sum, { tabs }) => sum + tabs.length, 0);
-  const fullHeight = groups.length * headerHeight + totalTabs * tabPitch
-    + Math.max(0, groups.length - 1) * groupGap;
+  const { groups, totalTabs, fullHeight } = terminalGroups(spaces);
   if (fullHeight <= available) return { groups, totalTabs, hiddenTabs: 0 };
 
   const visible = [];
