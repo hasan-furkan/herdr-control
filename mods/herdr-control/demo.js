@@ -135,13 +135,20 @@ function createDemoData(now) {
   const quota = (five, week, offset) => ({
     five: windowLimit(five, offset), week: windowLimit(week, 4150), read_at: time(2) / 1000,
   });
+  // Claude's model week is always shown; Codex is scarce, OpenCode used up, and Antigravity's second group is scarce and was last read a while ago.
   const limits = {
     claude: {
-      ...quota(23, 61, 75),
-      week_fable: { ...windowLimit(71, 4150), window_minutes: 10080, label: "Fable week" },
+      ...quota(93, 61, 75),
+      week_fable: { ...windowLimit(71, 4150), window_minutes: 10080, group: "Fable" },
     },
-    codex: quota(74, 52, 150),
-    antigravity: quota(89, 72, 210),
+    codex: quota(74, 13, 150),
+    antigravity: {
+      five: { ...windowLimit(89, 210), window_minutes: 300, group: "Gemini" },
+      week: { ...windowLimit(72, 4150), window_minutes: 10080, group: "Gemini" },
+      five_claude_and_gpt: { ...windowLimit(100, 280), window_minutes: 300, group: "Claude and GPT", read_at: time(48) / 1000 },
+      week_claude_and_gpt: { ...windowLimit(18, 6300), window_minutes: 10080, group: "Claude and GPT", read_at: time(48) / 1000 },
+      read_at: time(2) / 1000,
+    },
     opencode: {
       five: { ...windowLimit(55, 185), window_minutes: 300, status: "ok" },
       week: { ...windowLimit(0, 2 * 24 * 60), window_minutes: 10080, status: "rate-limited" },

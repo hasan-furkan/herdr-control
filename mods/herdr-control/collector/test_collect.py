@@ -12,10 +12,11 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import time
 from tempfile import TemporaryDirectory
 from types import ModuleType
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import urllib.error
 
 import collect
@@ -60,6 +61,8 @@ class CollectorTests(unittest.TestCase):
         for name in (
             "HERDR_CONTROL_OPENCODE_KEY_LOOKUP",
             "HERDR_CONTROL_CLAUDE_PROBE",
+            "HERDR_CONTROL_CODEX_PROBE",
+            "HERDR_CONTROL_AGY_PROBE",
             "XDG_DATA_HOME",
             "OPENCODE_DB",
             "APPDATA",
@@ -68,11 +71,11 @@ class CollectorTests(unittest.TestCase):
             saved = os.environ.pop(name, None)
             if saved is not None:
                 self.addCleanup(os.environ.__setitem__, name, saved)
-        # Never let a developer's installed Claude CLI run during the suite.
+        # Never let an installed program run during the suite.
         # Individual tests opt in by patching this lookup.
-        self._claude_lookup = patch.object(collect, "_find_claude_command", return_value=None)
-        self._claude_lookup.start()
-        self.addCleanup(self._claude_lookup.stop)
+        self._program_lookup = patch.object(collect, "_find_program", return_value=None)
+        self._program_lookup.start()
+        self.addCleanup(self._program_lookup.stop)
 
     def test_ssh_config_hosts_collect_only_literal_aliases(self):
         config = self.home / ".ssh" / "config"
@@ -550,48 +553,135 @@ class CollectorTests(unittest.TestCase):
             "sessions": 1, "active_s": 0, "estimated": True, "project": "",
         }])
 
-    def test_codex_limits_use_latest_log_and_cache_before_expiration(self):
-        path = self.home / ".codex" / "sessions" / "2026" / "session.jsonl"
-        path.parent.mkdir(parents=True)
-        reset = self.now + 3600
-        windows = {"primary": {"used_percent": 13, "window_minutes": 300, "resets_at": reset},
-                   "secondary": {"used_percent": "54.5", "window_minutes": 10080, "resets_at": self.now - 1}}
-        record = {"payload": {"wrapped": [{"rate_limits": windows}]}}
-        path.write_text('{"rate_limits": null}\n' + json.dumps(record) + '\n{"rate_limits":',
-                        encoding="utf-8")
+    def codex_log(self, name, at, limits):
+        path = self.home / ".codex/sessions" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.fromtimestamp(at, timezone.utc).isoformat()
+        with path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"timestamp": stamp, "payload": {"rate_limits": limits}}) + "\n")
+        return path
+
+    def limits(self, now=None, errors=None, **options):
+        errors = [] if errors is None else errors
+        return collect.collect_limits(self.cache, errors, self.home, self.now if now is None else now, **options)
+
+    def ask(self, provider, *answers):
+        """Install `provider` with these answers, one per question; an exception is a failed question."""
+        command = collect.ASK_PROGRAMS[provider][0]
+        question = Mock(side_effect=list(answers))
+        for patcher in (
+            patch.object(collect, "_find_program", side_effect=lambda name, home=None: name if name == command else None),
+            patch.dict(collect.ASK_PROGRAMS, {provider: (command, question)}),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return question
+
+    def test_codex_log_numbers_are_dated_by_their_line_and_unknown_after_the_reset(self):
+        read_at = self.now - 5000
+        reset = self.now + 100
+        path = self.codex_log("a.jsonl", read_at, {
+            "primary": {"used_percent": 30, "window_minutes": 300, "resets_at": reset}, "secondary": None})
         os.utime(path, (self.now, self.now))
-        self.assertEqual(collect.codex_limits(self.home, self.cache, self.now), {
-            "five": {"remaining": 87.0, "resets_at": reset, "window_minutes": 300},
-            "week": {"remaining": 100, "resets_at": None, "window_minutes": 10080},
-            "source": "file", "read_at": self.now,
-        })
-        stamp = collect._read_cache(self.cache / "codex-limits.json")["newest"][0]
-        self.assertRegex(stamp, r"^codex::[0-9a-f]{64}$")
-        self.assertNotIn(str(path), stamp)
+        five = self.limits()["codex"]["five"]
+        self.assertEqual((five["remaining"], five["read_at"]), (70.0, read_at))
         with patch.object(collect, "_read_codex_limits", side_effect=AssertionError("unchanged log reread")):
-            expired = collect.codex_limits(self.home, self.cache, reset + 1)
-            self.assertEqual(expired["five"], {"remaining": 100, "resets_at": None, "window_minutes": 300})
-        windows["primary"]["used_percent"] = 30
-        path.write_text(json.dumps(record), encoding="utf-8")
-        os.utime(path, (self.now + 1, self.now + 1))
-        self.assertEqual(collect.codex_limits(self.home, self.cache, self.now + 1)["five"]["remaining"], 70.0)
+            five = self.limits(reset + 1)["codex"]["five"]
+        self.assertEqual((five["remaining"], five["resets_at"], five["read_at"]), (None, None, read_at))
 
-    def test_codex_limits_classify_free_and_paid_windows_by_duration(self):
-        path = self.home / ".codex" / "sessions" / "session.jsonl"
-        path.parent.mkdir(parents=True)
-        free = {"rate_limits": {"primary": {"used_percent": 73, "window_minutes": 43200, "resets_at": self.now + 60}, "secondary": None}}
-        path.write_text(json.dumps(free) + "\n", encoding="utf-8")
-        os.utime(path, (self.now, self.now))
-        row = collect._read_codex_limits([(path, None, int(self.now * 1e9))], collect._ScanBudget("limits.codex", []))
-        self.assertEqual(row["month"]["remaining"], 27.0)
-        self.assertIsNone(row["five"])
-        self.assertIsNone(row["week"])
+    def test_codex_log_skips_the_limit_of_another_model(self):
+        window = {"used_percent": 60, "window_minutes": 300, "resets_at": self.now + 100}
+        self.codex_log("a.jsonl", self.now - 60, {"limit_id": "codex", "primary": window})
+        self.codex_log("a.jsonl", self.now - 30, {"limit_id": "codex_other", "primary": dict(window, used_percent=3)})
+        self.assertEqual(self.limits()["codex"]["five"]["remaining"], 40.0)
 
-        paid = {"rate_limits": {"primary": {"used_percent": 10, "window_minutes": 300}, "secondary": {"used_percent": 40, "window_minutes": 10080}}}
-        path.write_text(json.dumps(paid) + "\n", encoding="utf-8")
-        os.utime(path, (self.now + 1, self.now + 1))
-        row = collect._read_codex_limits([(path, None, int((self.now + 1) * 1e9))], collect._ScanBudget("limits.codex", []))
-        self.assertEqual((row["five"]["remaining"], row["week"]["remaining"]), (90.0, 60.0))
+    def test_codex_log_cut_off_is_not_one_percent_left(self):
+        reset = self.now + 100
+        self.codex_log("a.jsonl", self.now - 60, {
+            "primary": {"used_percent": 99, "window_minutes": 300, "resets_at": reset},
+            "secondary": {"used_percent": 60, "window_minutes": 10080, "resets_at": reset + 9999},
+            "rate_limit_reached_type": "rate_limit_reached"})
+        codex = self.limits()["codex"]
+        self.assertEqual(codex["reached"], {"until": reset})
+        self.assertEqual(codex["five"]["remaining"], 0)
+
+    def test_codex_windows_are_named_by_duration(self):
+        windows, blocked = collect._codex_windows({
+            "primary": {"used_percent": 73, "window_minutes": 43200}, "secondary": None})
+        self.assertEqual((list(windows), blocked), (["month"], False))
+        windows, _ = collect._codex_windows({
+            "primary": {"used_percent": 10, "window_minutes": 300}, "secondary": {"used_percent": 40, "window_minutes": 10080}})
+        self.assertEqual({key: window["remaining"] for key, window in windows.items()}, {"five": 90, "week": 60})
+
+    def codex_answer(self, five=26, week=40, allowed=True, **extra):
+        main = {"limitId": "codex", "limitName": None,
+                "primary": {"usedPercent": five, "windowDurationMins": 300, "resetsAt": self.now + 100},
+                "secondary": {"usedPercent": week, "windowDurationMins": 10080, "resetsAt": self.now + 9000},
+                "rateLimitReachedType": None}
+        return {"ordinaryUsageAllowed": allowed, "rateLimits": main, "rateLimitsByLimitId": {"codex": main, **extra}}
+
+    def test_codex_word_counts_more_than_its_percentages(self):
+        windows, reached = collect._codex_usage(self.codex_answer(allowed=False))
+        self.assertEqual((windows["five"]["remaining"], reached), (74, {"until": None}))
+        windows, reached = collect._codex_usage(self.codex_answer(five=99, allowed=False))
+        self.assertEqual((windows["five"]["remaining"], reached), (0, {"until": self.now + 100}))
+        self.assertIsNone(collect._codex_usage(self.codex_answer())[1])
+
+    def test_codex_limit_of_one_model_gets_its_own_rows(self):
+        other = {"limitName": "Example Model", "primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": self.now + 5}}
+        windows, reached = collect._codex_usage(self.codex_answer(codex_example=other))
+        self.assertEqual(windows["five"]["remaining"], 74)
+        self.assertEqual((windows["five_example_model"]["remaining"], windows["five_example_model"]["group"]), (0, "Example Model"))
+        self.assertIsNone(reached)
+        self.assertIsNone(collect._reached(windows))
+
+    def test_a_question_is_asked_every_five_minutes_and_sooner_only_on_refresh(self):
+        window = {"five": collect._limit_window(50, None, 300)}
+        question = self.ask("codex", *[(window, None)] * 5)
+        for at, fresh, count in ((0, False, 1), (299, False, 1), (300, False, 2), (305, True, 2), (311, True, 3), (320, False, 3)):
+            self.limits(self.now + at, fresh=fresh)
+            self.assertEqual(question.call_count, count, at)
+
+    def test_a_failed_question_keeps_the_last_good_numbers_with_their_own_time(self):
+        reset = self.now + 3000
+        window = {"five": collect._limit_window(50, reset, 300)}
+        for provider in collect.ASK_PROGRAMS:
+            with self.subTest(provider=provider):
+                question = self.ask(provider, (window, None), subprocess.TimeoutExpired("x", 1), collect._Unanswered("not signed in"))
+                errors = []
+                self.limits(errors=errors)
+                failed = self.limits(self.now + 300, errors)[provider]
+                self.assertEqual(errors, [f"limits.{provider}: TimeoutExpired"])
+                self.assertEqual((failed["five"]["remaining"], failed["five"]["read_at"], failed["read_at"]), (50, self.now, self.now))
+                self.assertEqual(failed["problem"], "no answer")
+                self.limits(self.now + 599)
+                self.assertEqual(question.call_count, 2)
+                self.assertEqual(self.limits(self.now + 600)[provider]["problem"], "not signed in")
+                after = self.limits(reset)[provider]
+                self.assertEqual((after["five"]["remaining"], after["five"]["resets_at"]), (None, None))
+
+    def test_one_question_at_a_time_and_a_dead_lock_is_given_up(self):
+        question = self.ask("codex", ({"five": collect._limit_window(50, None)}, None))
+        self.cache.mkdir(mode=0o700, exist_ok=True)
+        lock = self.cache / "codex-quota.lock"
+        lock.touch()
+        self.assertIsNone(self.limits()["codex"])
+        old = time.time() - collect.ASK_LOCK_STALE - 1
+        os.utime(lock, (old, old))
+        self.limits()
+        self.assertEqual(self.limits()["codex"]["five"]["remaining"], 50)
+        self.assertEqual(question.call_count, 1)
+        self.assertFalse(lock.exists())
+
+    def test_a_program_that_is_not_installed_has_no_entry(self):
+        self.assertEqual(self.limits(), dict.fromkeys(collect.LIMIT_PROVIDERS))
+
+    def test_a_probe_can_be_switched_off(self):
+        for command, provider in (("CLAUDE", "claude"), ("CODEX", "codex"), ("AGY", "antigravity")):
+            question = self.ask(provider)
+            with patch.dict(os.environ, {f"HERDR_CONTROL_{command}_PROBE": "0"}):
+                self.assertIsNone(self.limits()[provider])
+            question.assert_not_called()
 
     def test_opencode_limits_use_the_newest_quota_error_and_only_emit_safe_fields(self):
         root = self.home / ".local" / "share" / "opencode" / "log"
@@ -941,7 +1031,8 @@ class CollectorTests(unittest.TestCase):
         failure = urllib.error.HTTPError(collect.OPENCODE_USAGE_URL, 401, "Unauthorized", {}, None)
         with patch.dict(os.environ, {}, clear=True), \
                 patch.object(collect, "_opencode_fetch_body", side_effect=failure):
-            self.assertIsNone(collect.opencode_limits(self.home, self.now + 61, self.cache, errors, notes))
+            kept = collect.opencode_limits(self.home, self.now + 61, self.cache, errors, notes)
+        self.assertEqual(kept["read_at"], self.now)
         self.assertEqual(errors, ["opencode usage: HTTP 401"])
         self.assertNotIn(key, json.dumps({"errors": errors, "notes": notes}))
         self.assertNotIn(key, (self.cache / "opencode-usage.json").read_text(encoding="utf-8"))
@@ -979,336 +1070,232 @@ class CollectorTests(unittest.TestCase):
             token, _ = collect.opencode_go_token(self.home)
         self.assertEqual(token, "sk-fake-GO-CHANNEL-0011")
 
-    def test_limits_file_staleness_and_windows_default(self):
+    def test_limits_files_expire(self):
         limits = {"five": {"remaining": 87.0, "resets_at": None}, "week": None}
-        claude = self.write_json(".claude/limits-claude.json", {"at": self.now - 6 * 3600 + 1, "claude": limits})
-        agy = self.write_json(".claude/limits.json", {"at": self.now - 3599, "agy": {"gemini": limits}})
+        self.write_json(".claude/limits-claude.json", {"at": self.now - 6 * 3600 + 1, "claude": limits})
+        self.write_json(".claude/limits.json", {"at": self.now - 3599, "agy": {"gemini": limits}})
+        data = self.limits()
+        self.assertEqual(data["claude"]["five"], {"remaining": 87.0, "resets_at": None, "read_at": self.now - 6 * 3600 + 1})
+        self.assertEqual((data["antigravity"]["source"], data["antigravity"]["five"]["group"]), ("file", "Gemini"))
+        self.assertEqual(self.limits(self.now + 1), dict.fromkeys(collect.LIMIT_PROVIDERS))
+
+    AGY_REPLY = {"status": "SUCCESS", "command": {"data": {"groups": [
+        {"name": "Gemini Models", "buckets": [
+            {"window": "weekly", "remaining_fraction": 0.46, "reset_time": "2026-11-24T18:00:00Z"},
+            {"window": "5h", "remaining_fraction": 0.874, "reset_time": "2026-11-20T18:00:00Z"},
+        ]},
+        {"name": "Claude and GPT models", "buckets": [
+            {"window": "weekly", "remaining_fraction": 1}, {"window": "5h", "remaining_fraction": 0},
+            {"window": "daily", "remaining_fraction": 0.5}, None,
+        ]},
+        None,
+    ]}}}
+
+    def test_agy_shows_both_groups(self):
+        windows = collect._agy_windows(self.AGY_REPLY)
+        self.assertEqual({key: (window["remaining"], window["group"]) for key, window in windows.items()}, {
+            "five": (87.4, "Gemini"), "week": (46.0, "Gemini"),
+            "five_claude_and_gpt": (0, "Claude and GPT"), "week_claude_and_gpt": (100, "Claude and GPT"),
+        })
+        self.assertEqual(windows["five"]["resets_at"], 1795197600)
+        self.assertIsNone(collect._reached(windows), "the empty group stops only its own models")
+        for bad in ({}, [], None, {"command": {"data": {"groups": 3}}}):
+            self.assertEqual(collect._agy_windows(bad), {})
+
+    def test_agy_is_asked_on_windows_without_a_setting(self):
+        binary = self.agy_file(b"1.6.2")
         with patch.object(collect, "IS_WINDOWS", True), patch.dict(os.environ, {}, clear=True), \
-                patch.object(collect, "_run", side_effect=AssertionError("unexpected agy probe")):
-            data = collect.collect_limits(self.cache, [], self.home, self.now)
-            self.assertEqual(data["claude"]["five"], limits["five"])
-            self.assertEqual(data["antigravity"]["source"], "file")
-            self.assertIsNone(data["codex"])
-            self.assertEqual(collect.collect_limits(self.cache, [], self.home, self.now + 1),
-                             dict.fromkeys(collect.LIMIT_PROVIDERS))
-            claude.unlink()
-            agy.unlink()
-            self.assertEqual(collect.collect_limits(self.cache, [], self.home, self.now),
-                             dict.fromkeys(collect.LIMIT_PROVIDERS))
+                patch.object(collect, "_find_program", side_effect=lambda name, home=None: binary if name == "agy" else None), \
+                patch.object(collect, "_question", return_value=json.dumps(self.AGY_REPLY)) as question:
+            self.assertEqual(self.limits()["antigravity"]["five"]["remaining"], 87.4)
+        self.assertEqual(question.call_args.args[0], [binary, "usage", "--json"])
 
-    def test_agy_cache_ttl_constants_and_function(self):
-        self.assertEqual(collect.AGY_CACHE_TTL_WINDOWS_S, 3600)
-        self.assertEqual(collect.AGY_CACHE_TTL_UNIX_S, 300)
-        self.assertEqual(collect.AGY_PROBE_COOLDOWN_S, 60)
-        self.assertEqual(collect.agy_cache_ttl_seconds(is_windows=True), 3600)
-        self.assertEqual(collect.agy_cache_ttl_seconds(is_windows=False), 300)
+    def agy_file(self, version):
+        path = self.home / "agy.exe"
+        path.write_bytes(b"x9.9.9" * 100 + (b"\xff Go buildinf:" + b"\0" * 90 + b"false" + version + b"\n" if version else b""))
+        return str(path)
 
-    def test_agy_opt_in_probe_caches_failures(self):
-        with patch.object(collect, "IS_WINDOWS", True), patch.dict(os.environ, {"HERDR_CONTROL_AGY_PROBE": "1"}), \
-                patch.object(collect.shutil, "which", return_value="agy"), \
-                patch.object(collect, "_run", side_effect=OSError) as run:
-            self.assertIsNone(collect.collect_limits(self.cache, [], self.home, self.now)["antigravity"])
-            self.assertIsNone(collect.collect_limits(self.cache, [], self.home, self.now + 3599)["antigravity"])
-            self.assertEqual(run.call_count, 1)
-            collect.collect_limits(self.cache, [], self.home, self.now + 3600)
-            self.assertEqual(run.call_count, 2)
+    def test_an_agy_that_could_open_its_updater_window_is_never_started_on_windows(self):
+        for version, problem in ((b"1.5.30", "update Antigravity to see its limits"), (b"", "version unknown, not asked")):
+            with self.subTest(version=version), patch.object(collect, "IS_WINDOWS", True), \
+                    patch.object(collect, "_question", side_effect=AssertionError("agy started")), \
+                    patch.object(collect.subprocess, "Popen", side_effect=AssertionError("agy started")):
+                with self.assertRaises(collect._Unanswered) as caught:
+                    collect._ask_agy(self.agy_file(version), self.cache)
+                self.assertEqual(str(caught.exception), problem)
+        for version in (b"1.6.2", b"1.10.0", b"2.0.0"):
+            self.assertGreaterEqual(collect._agy_version(self.agy_file(version)), collect.AGY_MIN_VERSION_WINDOWS)
+        self.assertIsNone(collect._agy_version(str(self.home / "missing.exe")))
 
-    def test_agy_probe_cooldown_on_unix(self):
-        with patch.object(collect, "IS_WINDOWS", False), \
-                patch.object(collect.shutil, "which", return_value="agy"), \
-                patch.object(collect, "_run", side_effect=OSError) as run:
-            self.assertIsNone(collect.collect_limits(self.cache, [], self.home, self.now)["antigravity"])
-            self.assertIsNone(collect.collect_limits(self.cache, [], self.home, self.now + 299)["antigravity"])
-            self.assertEqual(run.call_count, 1)
-            collect.collect_limits(self.cache, [], self.home, self.now + 300)
-            self.assertEqual(run.call_count, 2)
+    def test_every_question_starts_without_a_window_and_without_the_updater(self):
+        """Fails when a program is started past `_question`, or `_question` loses the variable or the flag."""
+        binary = self.agy_file(b"1.6.2")
+        starts = []
 
-    def test_agy_probe_re_probes_on_new_activity_with_rate_limit(self):
-        conv_dir = self.home / ".gemini" / "antigravity-cli" / "conversations"
-        conv_dir.mkdir(parents=True)
-        db_file = conv_dir / "session.db"
-        db_file.touch()
-        os.utime(db_file, (self.now - 100, self.now - 100))
+        def popen(cmd, **options):
+            starts.append((cmd, options))
+            raise OSError
 
-        with patch.object(collect, "IS_WINDOWS", False), \
-                patch.object(collect.shutil, "which", return_value="agy"), \
-                patch.object(collect, "_run", side_effect=OSError) as run:
-            # 1. Initial probe at self.now (activity was at now - 100). Probe records fetched_at = self.now.
-            self.assertIsNone(collect.collect_limits(self.cache, [], self.home, self.now)["antigravity"])
-            self.assertEqual(run.call_count, 1)
+        with patch.object(collect.subprocess, "Popen", side_effect=popen), \
+                patch.object(collect, "CREATE_NO_WINDOW", 0x08000000), \
+                patch.dict(os.environ, {"OPENAI_API_KEY": "x", "ANTHROPIC_AUTH_TOKEN": "x", "KEEP_ME": "y"}), \
+                patch.object(collect, "_find_program", side_effect=lambda name, home=None: binary if name == "agy" else name):
+            self.limits()
+        self.assertEqual(len(starts), 3)
+        for cmd, options in starts:
+            self.assertEqual(options["env"]["AGY_CLI_DISABLE_AUTO_UPDATE"], "1")
+            self.assertEqual(options["creationflags"] & 0x08000000, 0x08000000)
+            self.assertEqual(options["creationflags"] & 0x8, 0, "a detached process gives its children visible consoles")
+            self.assertEqual((options["env"].get("OPENAI_API_KEY"), options["env"].get("ANTHROPIC_AUTH_TOKEN")), (None, None))
+            self.assertEqual(options["env"]["KEEP_ME"], "y")
 
-            # 2. Idle state: no new activity, within TTL (300s) -> no probe.
-            self.assertIsNone(collect.collect_limits(self.cache, [], self.home, self.now + 100)["antigravity"])
-            self.assertEqual(run.call_count, 1)
+    def test_agy_is_started_in_one_place_only(self):
+        source = Path(collect.__file__).read_text(encoding="utf-8")
+        calls = [node for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Call)]
+        named = lambda call, *names: getattr(call.func, "id", getattr(call.func, "attr", None)) in names
+        for call in calls:
+            if named(call, "_run", "run", "check_output", "call", "Popen"):
+                self.assertNotIn("agy", ast.unparse(call))
+        self.assertEqual(sum(named(call, "Popen") for call in calls), 2)
 
-            # 3. New activity occurs at now + 30 (which is newer than fetched_at = now).
-            os.utime(db_file, (self.now + 30, self.now + 30))
+    def question(self, code, *args, **options):
+        python = getattr(sys, "_base_executable", None) or sys.executable
+        return collect._question([python, "-I", "-c", code], self.home, *args, **options)
 
-            # But check at now + 40 (< 60s cooldown from last probe at now) -> no probe.
-            self.assertIsNone(collect.collect_limits(self.cache, [], self.home, self.now + 40)["antigravity"])
-            self.assertEqual(run.call_count, 1)
+    def test_question_returns_the_answer_while_the_program_still_runs(self):
+        code = "import sys,time\nprint('noise')\nprint(sys.stdin.readline(),flush=True)\nsys.stdin.read()"
+        self.assertEqual(self.question(code, [{"id": 2}], lambda message: message.get("id")), 2)
+        self.assertEqual(self.question("print('all')").strip(), "all")
+        with self.assertRaises(collect._Unanswered):
+            self.question("print('{}')", (), lambda message: None)
 
-            # Check at now + 60 (>= 60s cooldown, activity at now+30 > fetched_at=now) -> re-probe!
-            self.assertIsNone(collect.collect_limits(self.cache, [], self.home, self.now + 60)["antigravity"])
-            self.assertEqual(run.call_count, 2)
+    def test_a_question_that_hangs_ends_with_its_children(self):
+        code = ("import subprocess,sys,time\n"
+                "p=subprocess.Popen([sys.executable,'-I','-c','import time;time.sleep(60)'],creationflags=%d)\n"
+                "open('child','w').write(str(p.pid))\ntime.sleep(60)" % collect.CREATE_NO_WINDOW)
+        started = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.question(code, timeout=3)
+        self.assertLess(time.monotonic() - started, 10)
+        pid = int((self.home / "child").read_text())
+        for _ in range(40):
+            if not self.is_running(pid):
+                return
+            time.sleep(0.05)
+        self.fail("a child stayed behind")
 
-    def test_agy_probe_windows_no_probe_even_with_new_activity(self):
-        conv_dir = self.home / ".gemini" / "antigravity-cli" / "conversations"
-        conv_dir.mkdir(parents=True)
-        db_file = conv_dir / "session.db"
-        db_file.touch()
-        os.utime(db_file, (self.now + 10, self.now + 10))
+    def is_running(self, pid):
+        if os.name == "nt":
+            kernel32 = collect.ctypes.WinDLL("kernel32")
+            kernel32.OpenProcess.restype = collect.ctypes.c_void_p
+            handle = collect.ctypes.c_void_p(kernel32.OpenProcess(0x100000, False, pid))
+            if not handle:
+                return False
+            try:
+                return kernel32.WaitForSingleObject(handle, 0) != 0
+            finally:
+                kernel32.CloseHandle(handle)
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
 
-        with patch.object(collect, "IS_WINDOWS", True), patch.dict(os.environ, {}, clear=True), \
-                patch.object(collect.shutil, "which", return_value="agy"), \
-                patch.object(collect, "_run", side_effect=AssertionError("probe should not run on Windows")):
-            self.assertIsNone(collect.collect_limits(self.cache, [], self.home, self.now)["antigravity"])
-
-    def test_agy_probe_parser_selects_gemini(self):
-        reply = {"command": {"data": {"groups": [
-            {"name": "Argon", "buckets": [{"window": "5h", "remaining_fraction": 0.1}]},
-            {"name": "Gemini", "buckets": [
-                {"window": "5h", "remaining_fraction": 0.87, "reset_time": "2026-11-20T18:00:00Z"},
-                {"window": "weekly", "remaining_fraction": 0.46},
-            ]},
-        ]}}}
-        result = collect._parse_agy_limits(reply, self.now)
-        self.assertEqual(result["five"]["remaining"], 87.0)
-        self.assertEqual(result["five"]["resets_at"], 1795197600)
-        self.assertEqual(result["week"], {"remaining": 46.0, "resets_at": None})
-        self.assertEqual(result["source"], "cli")
-        legacy = {"response": "Gemini\tFive hour\t87%\t2026-11-20T18:00:00Z\nGemini\tWeekly\t46%"}
-        self.assertEqual(collect._parse_agy_limits(legacy, self.now), result)
-
-    def claude_reply(self, payload, subtype="success"):
-        return json.dumps({
-            "type": "control_response",
-            "response": {"subtype": subtype, "response": payload},
-        }) + "\n"
-
-    def claude_payload(self, models="absent"):
+    def claude_payload(self, models="absent", five=20, precise=None):
         limits = {
-            "five_hour": {"utilization": 20, "resets_at": "2026-12-05T15:40:00+00:00"},
+            "five_hour": {"utilization": five, "utilization_precise": precise, "resets_at": "2026-12-05T15:40:00+00:00"},
             "seven_day": {"utilization": 40, "resets_at": "2026-12-11T17:00:00+00:00"},
         }
         if models != "absent":
             limits["model_scoped"] = models
-        return {
-            "subscription_type": "fake-subscription",
-            "rate_limits_available": True,
-            "rate_limits": limits,
-        }
+        return {"subscription_type": "fake-subscription", "rate_limits_available": True, "rate_limits": limits}
 
     def test_claude_usage_parses_account_and_model_windows(self):
-        payload = self.claude_payload(models=[{
-            "display_name": "Fable",
-            "utilization": 25,
-            "utilization_precise": 24.7,
+        windows = collect._claude_usage_windows(self.claude_payload(models=[{
+            "display_name": "Fable", "utilization": 25, "utilization_precise": 24.7,
             "resets_at": "2026-12-11T17:00:00+00:00",
-        }])
-        five_at, _ = collect._parse_iso_to_epoch("2026-12-05T15:40:00+00:00")
+        }]))
         week_at, _ = collect._parse_iso_to_epoch("2026-12-11T17:00:00+00:00")
-        self.assertEqual(collect._parse_claude_usage_output(self.claude_reply(payload)), {
-            "five": {"remaining": 80.0, "resets_at": five_at, "window_minutes": 300},
-            "week": {"remaining": 60.0, "resets_at": week_at, "window_minutes": 10080},
-            "week_fable": {
-                "remaining": 75.3,
-                "resets_at": week_at,
-                "window_minutes": 10080,
-                "label": "Fable week",
-            },
-        })
+        self.assertEqual((windows["five"]["remaining"], windows["week"]["remaining"]), (80, 60))
+        self.assertEqual(windows["week_fable"], {
+            "remaining": 75.3, "resets_at": week_at, "window_minutes": 10080, "group": "Fable"})
+
+    def test_a_blocked_claude_has_nothing_left(self):
+        windows = collect._claude_usage_windows(self.claude_payload(five=100, precise=99.9))
+        self.assertEqual(windows["five"]["remaining"], 0)
+        self.assertEqual(collect._reached(windows), {"until": windows["five"]["resets_at"]})
 
     def test_claude_usage_accepts_missing_null_and_empty_model_windows(self):
         for models in ("absent", None, []):
             with self.subTest(models=models):
-                windows = collect._parse_claude_usage_output(
-                    self.claude_reply(self.claude_payload(models))
-                )
-                self.assertEqual(set(windows), {"five", "week"})
+                self.assertEqual(set(collect._claude_usage_windows(self.claude_payload(models))), {"five", "week"})
+        self.assertEqual(collect._claude_usage_windows({"rate_limits_available": False, "rate_limits": None}), {})
 
-    def test_claude_usage_rejects_null_and_non_success_replies(self):
-        payload = {"rate_limits_available": False, "rate_limits": None}
-        self.assertEqual(collect._parse_claude_usage_output(self.claude_reply(payload)), {})
-        self.assertIsNone(collect._parse_claude_usage_output(
-            self.claude_reply(self.claude_payload(), subtype="error")
-        ))
-        self.assertIsNone(collect._parse_claude_usage_output('{"type":"control_response",'))
+    def test_claude_answer_takes_only_a_successful_control_response(self):
+        self.assertIsNone(collect._claude_answer({"type": "system"}))
+        self.assertEqual(collect._claude_answer({"type": "control_response", "response": {"subtype": "success", "response": {"a": 1}}}), {"a": 1})
+        with self.assertRaises(collect._Unanswered):
+            collect._claude_answer({"type": "control_response", "response": {"subtype": "error"}})
 
-    def test_claude_usage_skips_malformed_json_lines(self):
-        valid = self.claude_reply(self.claude_payload()).rstrip("\n")
-        stdout = 'not-json\n{"type":"control_response",\n' + valid + "\n"
-        windows = collect._parse_claude_usage_output(stdout)
-        self.assertEqual(set(windows), {"five", "week"})
-
-    def test_claude_model_slug_and_label_rules(self):
-        week_at = "2026-12-11T17:00:00+00:00"
-        rows = [
-            {"display_name": "  Fable Pro 2  ", "utilization": 10, "resets_at": week_at},
-            {"display_name": "!!!", "utilization": 11, "resets_at": week_at},
-            {"display_name": 123, "utilization": 12, "resets_at": week_at},
-            {"display_name": "No Percent", "resets_at": week_at},
-            {"display_name": "a" * 40, "utilization": 13, "resets_at": week_at},
-            {"display_name": "Fourth", "utilization": 14, "resets_at": week_at},
-            {"display_name": "Fifth", "utilization": 15, "resets_at": week_at},
-        ]
+    def test_claude_model_slug_and_group_rules(self):
+        rows = [{"display_name": name, "utilization": 10} for name in
+                ("  Fable Pro 2  ", "!!!", 123, "a" * 60, "Fourth", "Fifth", "Sixth")] + [{"display_name": "No Percent"}]
         windows = collect._claude_usage_windows({"rate_limits": {"model_scoped": rows}})
-        self.assertEqual(
-            list(windows),
-            ["week_fable_pro_2", "week_" + "a" * 40, "week_fourth", "week_fifth"],
-        )
-        self.assertEqual(windows["week_fable_pro_2"]["label"], "Fable Pro 2 week")
-        self.assertEqual(windows["week_" + "a" * 40]["label"], "a" * 24 + " week")
+        self.assertEqual(list(windows)[:2], ["week_fable_pro_2", "week_" + "a" * 40])
+        self.assertLessEqual(len(windows), 6)
+        self.assertEqual(windows["week_fable_pro_2"]["group"], "Fable Pro 2")
+        self.assertEqual(windows["week_" + "a" * 40]["group"], "a" * 24)
 
-    def test_claude_probe_uses_the_control_request_and_caches_for_300_seconds(self):
-        stdout = self.claude_reply(self.claude_payload())
-        errors = []
-        with patch.object(collect, "_find_claude_command", return_value="claude"), \
-                patch.dict(os.environ, {}, clear=True), \
-                patch.object(collect, "_run", return_value=subprocess.CompletedProcess([], 0, stdout, "")) as run:
-            first = collect._probe_claude_usage(self.cache, self.now, errors, home=self.home)
-            second = collect._probe_claude_usage(self.cache, self.now + 299, errors, home=self.home)
-            third = collect._probe_claude_usage(self.cache, self.now + 300, errors, home=self.home)
-        self.assertEqual(run.call_count, 2)
-        self.assertEqual(first, second)
-        self.assertEqual(first["read_at"], self.now)
-        self.assertEqual(third["read_at"], self.now + 300)
-        self.assertEqual(errors, [])
-        args, kwargs = run.call_args_list[0]
-        self.assertEqual(args[0], [
+    def test_the_cache_holds_only_normalized_windows(self):
+        with patch.object(collect, "_find_program", side_effect=lambda name, home=None: name if name == "claude" else None), \
+                patch.object(collect, "_question", return_value=self.claude_payload()) as question:
+            self.limits()
+        self.assertEqual(question.call_args.args[0], [
             "claude", "-p", "--no-session-persistence", "--setting-sources=",
-            "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-        ])
-        self.assertEqual(kwargs["timeout"], collect.CLAUDE_USAGE_TIMEOUT)
-        self.assertEqual(kwargs["cwd"], str(self.cache))
-        self.assertEqual(kwargs["input_text"], collect.CLAUDE_USAGE_REQUEST)
-
-    def test_claude_probe_cooldown_applies_after_a_failure(self):
-        errors = []
-        with patch.object(collect, "_find_claude_command", return_value="claude"), \
-                patch.dict(os.environ, {}, clear=True), \
-                patch.object(collect, "_run", side_effect=OSError) as run:
-            self.assertIsNone(collect._probe_claude_usage(self.cache, self.now, errors, home=self.home))
-            self.assertIsNone(collect._probe_claude_usage(self.cache, self.now + 299, errors, home=self.home))
-            self.assertEqual(run.call_count, 1)
-            self.assertIsNone(collect._probe_claude_usage(self.cache, self.now + 300, errors, home=self.home))
-            self.assertEqual(run.call_count, 2)
-        self.assertEqual(errors[0], "limits.claude: OSError")
-        self.assertEqual(collect._read_cache(self.cache / "claude-usage.json"), {
-            "fetched_at": self.now + 300,
-            "windows": None,
-        })
-
-    def test_claude_probe_can_be_disabled(self):
-        with patch.dict(os.environ, {"HERDR_CONTROL_CLAUDE_PROBE": "0"}, clear=True), \
-                patch.object(collect, "_find_claude_command", return_value="claude"), \
-                patch.object(collect, "_run", side_effect=AssertionError("claude probe ran")) as run:
-            self.assertIsNone(collect._probe_claude_usage(self.cache, self.now, [], home=self.home))
-        run.assert_not_called()
-        self.assertFalse((self.cache / "claude-usage.json").exists())
-
-    def test_claude_usage_cache_contains_only_normalized_windows(self):
-        stdout = self.claude_reply(self.claude_payload(models=[{
-            "display_name": "Fable",
-            "utilization": 25,
-            "resets_at": "2026-12-11T17:00:00+00:00",
-        }]))
-        with patch.object(collect, "_find_claude_command", return_value="claude"), \
-                patch.dict(os.environ, {}, clear=True), \
-                patch.object(collect, "_run", return_value=subprocess.CompletedProcess([], 0, stdout, "")):
-            collect._probe_claude_usage(self.cache, self.now, [], home=self.home)
+            "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
         text = (self.cache / "claude-usage.json").read_text(encoding="utf-8")
-        cached = json.loads(text)
-        self.assertEqual(set(cached), {"fetched_at", "windows"})
-        self.assertEqual(cached["fetched_at"], self.now)
-        self.assertNotIn("subscription_type", text)
-        self.assertNotIn("rate_limits", text)
-        self.assertNotIn("display_name", text)
-        self.assertNotIn("five_hour", text)
+        self.assertEqual(set(json.loads(text)), {"version", "asked_at", "problem", "windows", "reached", "read_at"})
+        self.assertNotIn("fake-subscription", text)
 
-    def test_claude_limits_merge_uses_newer_window_and_keeps_model_window(self):
-        file_at = self.now - 1000
-        self.write_json(".claude/limits-claude.json", {"at": file_at, "claude": {
-            "five": {"remaining": 80, "resets_at": None},
-            "week": {"remaining": 60, "resets_at": None},
-        }})
-        probe_at = self.now - 100
-        self.assertTrue(collect._write_json_atomic(self.cache / "claude-usage.json", {
-            "fetched_at": probe_at,
-            "windows": {
-                "five": {"remaining": 70, "resets_at": None, "window_minutes": 300},
-                "week_fable": {
-                    "remaining": 50, "resets_at": None,
-                    "window_minutes": 10080, "label": "Fable week",
-                },
-            },
-        }))
-        with patch.object(collect, "_probe_agy_limits", return_value=None), \
-                patch.object(collect, "codex_limits", return_value=None), \
-                patch.object(collect, "opencode_limits", return_value=None):
-            claude = collect.collect_limits(self.cache, [], self.home, self.now)["claude"]
-        self.assertEqual(claude["five"]["remaining"], 70.0)
-        self.assertEqual(claude["week"]["remaining"], 60.0)
-        self.assertEqual(claude["week_fable"], {
-            "remaining": 50.0, "resets_at": None,
-            "window_minutes": 10080, "label": "Fable week",
-        })
-        self.assertEqual(claude["read_at"], probe_at)
-        self.assertEqual(claude["source"], "cli")
+    def claude_sources(self, file_at, file, probe):
+        """The plugin's file beside an answer that is 100 seconds old."""
+        self.write_json(".claude/limits-claude.json", {"at": file_at, "claude": file})
+        self.ask("claude", (probe, None))
+        self.limits(self.now - 100)
+        return self.limits()["claude"]
 
-    def test_claude_limits_merge_lets_a_newer_file_window_win(self):
-        probe_at = self.now - 200
-        self.assertTrue(collect._write_json_atomic(self.cache / "claude-usage.json", {
-            "fetched_at": probe_at,
-            "windows": {
-                "five": {"remaining": 70, "resets_at": None, "window_minutes": 300},
-                "week_fable": {
-                    "remaining": 50, "resets_at": None,
-                    "window_minutes": 10080, "label": "Fable week",
-                },
-            },
-        }))
-        file_at = self.now - 50
-        self.write_json(".claude/limits-claude.json", {"at": file_at, "claude": {
-            "five": {"remaining": 65, "resets_at": None},
-            "week": {"remaining": 55, "resets_at": None},
-        }})
-        with patch.object(collect, "_probe_agy_limits", return_value=None), \
-                patch.object(collect, "codex_limits", return_value=None), \
-                patch.object(collect, "opencode_limits", return_value=None):
-            claude = collect.collect_limits(self.cache, [], self.home, self.now)["claude"]
-        self.assertEqual(claude["five"]["remaining"], 65.0)
-        self.assertEqual(claude["week"]["remaining"], 55.0)
-        self.assertEqual(claude["week_fable"]["remaining"], 50.0)
-        self.assertEqual(claude["read_at"], file_at)
-        self.assertEqual(claude["source"], "cli")
+    def test_claude_windows_keep_their_own_times(self):
+        reset = self.now + 9000
+        claude = self.claude_sources(
+            self.now - 5 * 3600, {"five": {"remaining": 80, "resets_at": reset}, "week": {"remaining": 60, "resets_at": reset}},
+            {"five": collect._limit_window(70, reset, 300), "week_fable": collect._limit_window(50, reset, 10080, "Fable")})
+        self.assertEqual((claude["five"]["remaining"], claude["five"]["read_at"]), (70, self.now - 100))
+        self.assertEqual((claude["week"]["remaining"], claude["week"]["read_at"]), (60, self.now - 5 * 3600))
+        self.assertEqual((claude["read_at"], claude["source"]), (self.now - 100, "cli"))
 
-    def test_claude_limits_use_a_single_source_unchanged(self):
-        file_at = self.now - 50
-        self.write_json(".claude/limits-claude.json", {"at": file_at, "claude": {
-            "five": {"remaining": 65, "resets_at": None},
-        }})
-        with patch.object(collect, "_probe_agy_limits", return_value=None), \
-                patch.object(collect, "codex_limits", return_value=None), \
-                patch.object(collect, "opencode_limits", return_value=None):
-            claude = collect.collect_limits(self.cache, [], self.home, self.now)["claude"]
-        self.assertEqual(claude["five"]["remaining"], 65.0)
-        self.assertEqual(claude["read_at"], file_at)
-        self.assertEqual(claude["source"], "file")
+    def test_claude_file_wins_only_with_news(self):
+        reset = self.now + 9000
+        probe = {"five": collect._limit_window(70, reset, 300), "week": collect._limit_window(50, reset, 10080)}
+        claude = self.claude_sources(
+            self.now - 50, {"five": {"remaining": 65, "resets_at": reset}, "week": {"remaining": 55, "resets_at": reset}}, probe)
+        self.assertEqual((claude["five"]["remaining"], claude["five"]["read_at"]), (65, self.now - 50))
+        # An idle session writes the number it remembers again; within one window more cannot be left.
+        self.assertEqual((claude["week"]["remaining"], claude["week"]["read_at"]), (50, self.now - 100))
 
-        path = self.home / ".claude" / "limits-claude.json"
-        path.unlink()
-        self.assertTrue(collect._write_json_atomic(self.cache / "claude-usage.json", {
-            "fetched_at": self.now - 100,
-            "windows": {"five": {"remaining": 70, "resets_at": None, "window_minutes": 300}},
-        }))
-        with patch.object(collect, "_probe_agy_limits", return_value=None), \
-                patch.object(collect, "codex_limits", return_value=None), \
-                patch.object(collect, "opencode_limits", return_value=None):
-            claude = collect.collect_limits(self.cache, [], self.home, self.now)["claude"]
-        self.assertEqual(claude["five"]["remaining"], 70.0)
-        self.assertEqual(claude["read_at"], self.now - 100)
-        self.assertEqual(claude["source"], "cli")
+    def test_a_newer_window_replaces_one_that_was_reset(self):
+        old = {"five": dict(collect._limit_window(2, self.now - 10, 300), read_at=self.now - 100)}
+        new = {"five": dict(collect._limit_window(100, None), read_at=self.now)}
+        self.assertEqual(collect._merge_windows(old, new)["five"],
+                         {"remaining": 100, "resets_at": None, "read_at": self.now, "window_minutes": 300})
+
+    def test_opencode_keeps_its_last_good_numbers_after_a_failure(self):
+        body = json.dumps(self.opencode_body()).encode()
+        with patch.dict(os.environ, {"OPENCODE_GO_API_KEY": "fake-key"}, clear=True), \
+                patch.object(collect, "_opencode_fetch_body", side_effect=[body, TimeoutError()]):
+            first = collect.opencode_usage(self.cache, self.now, [], home=self.home)
+            for at in (60, 70):
+                self.assertEqual(collect.opencode_usage(self.cache, self.now + at, [], home=self.home), first)
+        self.assertEqual(first["read_at"], self.now)
 
 
 if __name__ == "__main__":

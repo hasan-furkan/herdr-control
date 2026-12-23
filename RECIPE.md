@@ -38,7 +38,7 @@ Ask the user to choose **Option A: Layout** or **Option B: Mod only** if their r
 
 ### Options and uninstall
 
-- Set `HERDR_CONTROL_PHRASES_FILE` in Herdr's environment for the phrasebook. On Windows, `HERDR_CONTROL_AGY_PROBE=1` enables the optional Antigravity quota probe. Customize traffic policies in `herdr-control/limits.js` and the agent roster in `herdr-control/catalog.local.js` under the installed `mods/` directory.
+- Set `HERDR_CONTROL_PHRASES_FILE` in Herdr's environment for the phrasebook. Customize traffic policies in `herdr-control/limits.js` and the agent roster in `herdr-control/catalog.local.js` under the installed `mods/` directory.
 - For screenshots, use the Tools overlay's **Herdr Control: Toggle demo data** or run `herdr-app do herdr-control.toggle-demo` while Herdr Control is visible. Run it again to resume live collection. The top bar shows **DEMO DATA** while enabled.
 - To uninstall, switch to the prior layout. Back up local mod settings and the installed layout. Remove only the layout file created during install and the four installed mod folders once no other layout refers to them. Remove an installed link by its name while preserving its target.
 - If Claude Code is installed, remove only the Herdr Claude limits plugin with the uninstall command below.

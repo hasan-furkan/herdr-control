@@ -5,7 +5,7 @@
 // redirecting the layout. Close the redirect tab after use.
 
 import { View, div } from "gpui-kit";
-import { v_flex, h_flex, Switch } from "gpui-base";
+import { v_flex, h_flex, Popover, Switch } from "gpui-base";
 import {
   props,
   shared,
@@ -35,7 +35,7 @@ import {
   currentView,
   startView,
 } from "./nav.js";
-import { startCollector } from "./collector.js";
+import { agyVersion, askingLimits, refreshLimits, startCollector } from "./collector.js";
 import {
   PAGE_SIZE,
   imageKey,
@@ -78,11 +78,16 @@ import { renderImageViewer } from "./screens/image-viewer.js";
 
 const { PALETTE, SIZES, RADII, monoFont, textFont, monoTheme } = palette;
 const { SCREENS, SCREEN_TITLES, RANGE_OPTIONS, formatClock, buildShellSummary } = dataModule;
-const { iconOf, chip } = uiModule;
+const { iconOf, chip, horizontalBar } = uiModule;
 
 const SCREEN_STORAGE_KEY = "herdr-control.screen";
 const STREAM_STORAGE_KEY = "herdr-control.stream";
-const USAGE_COLLAPSED_KEY = "herdr-control.usageCollapsed";
+const USAGE_SHEET_KEY = "herdr-control.usageSheet";
+const USAGE_SHEET_WIDTH = 340;
+// The columns of the closed Usage card; its bars take the rest.
+const USAGE_NAME_WIDTH = 64;
+const USAGE_LABEL_WIDTH = 44;
+const USAGE_PERCENT_WIDTH = 32;
 const DEMO_MACHINE_KEY = "herdr-control.demoMachine";
 const LEGACY_STATUS_KEY = "herdr-control.demoHiddenStatus";
 const NAV_TERMINAL_CONTROLS = {
@@ -94,116 +99,126 @@ const NAV_TERMINAL_CONTROLS = {
   errorHeight: 28,
 };
 
-function renderSidebarUsage(rows, narrow, autoCollapsed) {
-  const collapsed = shared(USAGE_COLLAPSED_KEY);
-  const percentLabel = (label, value) => `${label} ${value === null ? "—" : `${value}%`}`;
-  const summary = dataModule.summarizeUsageCard(rows);
-  const summaryColor = rows.some((row) => row.limitNotice) ? PALETTE.danger : PALETTE.muted;
-  const formatWindow = (win) => {
-    const pct = percentLabel(win.label, win.remaining);
-    return win.countdown && win.countdown !== "—" ? `${pct} · ${win.countdown}` : pct;
-  };
-  const details = () => rows.map((row) => {
-    const windows = row.windows?.length ? row.windows.map(formatWindow).join(" · ") : null;
-    const limit = row.id === "opencode"
-      ? [row.limitNotice, windows, row.goSpend ? `est. ${row.goSpend.label}` : null].filter(Boolean).join(" · ") || "—"
-      : row.hint ?? (windows ?? `${percentLabel("5h", row.five)} · ${percentLabel("week", row.week)}`);
-    return `${row.label} · ${limit} · today ${row.tokens}`;
-  }).join("\n");
-  const card = v_flex()
-    .id("sidebar-usage")
-    .w_full()
-    .p(narrow ? 6 : 10)
-    .gap(6)
-    .rounded(RADII.inner)
-    .bg(PALETTE.raised)
-    .border(1)
-    .border_color(PALETTE.line);
-  if (autoCollapsed && typeof collapsed !== "boolean") {
-    const label = narrow ? dataModule.summarizeUsageCard(rows, { compact: true }) : summary;
-    return card.tooltip(details()).child(
-      div().w_full().truncate().text_size(SIZES.xs).text_color(summaryColor)
-        .child(`Usage · ${label}`),
-    );
-  }
+// Color only when it matters: scarce or used up.
+const usageBarColor = (tone) =>
+  tone === "out" ? PALETTE.danger : tone === "scarce" ? PALETTE.warn : PALETTE.mono;
+const usageTextColor = (tone) =>
+  tone === "out" ? PALETTE.danger : tone === "scarce" ? PALETTE.warn : PALETTE.muted;
+// A used up limit keeps a full, colored track, because an empty bar shows no color.
+const usageBar = ({ remaining, tone }, height) => horizontalBar({
+  ratio: (remaining ?? 0) / 100,
+  height,
+  color: usageBarColor(tone),
+  trackColor: tone === "out" ? PALETTE.dangerBorder : PALETTE.track,
+});
 
-  const toggleCard = card.child(
-    h_flex().id("sidebar-usage-toggle").w_full().justify_between().gap(3)
-      .cursor_pointer().text_size(SIZES.xs).font_bold().text_color(PALETTE.text)
-      .role("button")
-      .accessibility_label(collapsed ? "Expand usage" : "Collapse usage")
-      .on_click(() => setShared(USAGE_COLLAPSED_KEY, !collapsed))
-      .child("Usage")
-      .child(collapsed ? "›" : "⌄"),
-  );
-  if (narrow) {
-    return toggleCard.tooltip(details())
-      .when(collapsed, (el) => el.child(div().truncate().text_size(SIZES.xs).text_color(summaryColor)
-        .child(dataModule.summarizeUsageCard(rows, { compact: true }))));
-  }
-  if (collapsed) {
-    return toggleCard.tooltip(details()).child(div().truncate().text_size(SIZES.xs).text_color(summaryColor).child(summary));
-  }
-  const percent = (label, value) =>
-    div().flex_none().whitespace_nowrap()
-      .text_color(value === null ? PALETTE.muted : value < 15 ? PALETTE.danger : value < 30 ? PALETTE.warn : PALETTE.ok)
-      .child(percentLabel(label, value));
-  const windowLine = (win) =>
-    h_flex().w_full().justify_between().gap(4).font_family(monoFont())
-      .child(percent(win.label, win.remaining))
-      .when(win.countdown && win.countdown !== "—", (el) =>
-        el.child(div().flex_none().whitespace_nowrap().text_color(PALETTE.muted)
-          .tooltip(`${win.label} window reset`).child(`· ${win.countdown}`)));
-  return toggleCard.children(rows.map((row) => {
-    const isOpenCode = row.id === "opencode";
-    const windows = row.windows?.length ? row.windows : null;
-    return v_flex()
-      .id(`sidebar-usage-${row.id}`)
-      .w_full()
-      .gap(2)
-      .pt(5)
-      .border_t(1)
-      .border_color(PALETTE.line)
-      .text_size(SIZES.xs)
+/** Always in sight: each program with its limits by name. A click opens the sheet upwards. */
+function renderSidebarUsage(card, { narrow = false, available, width, height }) {
+  const open = shared(USAGE_SHEET_KEY) === true;
+  const closed = dataModule.fitUsageCard(card, available, { narrow });
+  const words = dataModule.describeUsage(card);
+  const { paddingY, borderWidth, textHeight, rowGap, rail } = dataModule.USAGE_CARD_METRICS;
+  const text = (child, color) => div().h(textHeight).line_height(`${textHeight}px`)
+    .text_color(color).child(child);
+  const percent = (row) => text(row.value, usageTextColor(row.tone))
+    .flex_none().whitespace_nowrap().font_family(monoFont()).text_right();
+  const label = (row) => text(row.label, PALETTE.muted).truncate();
+
+  const wideRow = (item) => (row) =>
+    h_flex().id(`sidebar-usage-${item.id}-${row.key}`).w_full().h(textHeight).items_center().gap(6)
+      .child(label(row).w(USAGE_LABEL_WIDTH).flex_none())
+      .child(div().flex_1().min_w(0).child(usageBar(row, 4)))
+      .when(row.value !== "", (el) => el.child(percent(row).w(USAGE_PERCENT_WIDTH)));
+  const railRow = (item) => (row) =>
+    v_flex().id(`sidebar-usage-${item.id}-${row.key}`).w_full().gap(rail.barGap)
+      .child(row.stacked
+        ? v_flex().w_full().child(label(row).w_full()).child(percent(row).w_full())
+        : h_flex().w_full().h(textHeight).child(label(row).flex_1().min_w(0)).child(percent(row)))
+      .child(usageBar(row, rail.barHeight));
+
+  const program = (item) => {
+    const name = text(item.label, PALETTE.text).truncate();
+    return narrow
+      ? v_flex().id(`sidebar-usage-${item.id}`).w_full().gap(rail.rowGap)
+          .child(name.w_full()).children(item.rows.map(railRow(item)))
+      : h_flex().id(`sidebar-usage-${item.id}`).w_full().items_center().gap(6)
+          .child(name.w(USAGE_NAME_WIDTH).flex_none())
+          .child(v_flex().flex_1().min_w(0).gap(rowGap).children(item.rows.map(wideRow(item))));
+  };
+
+  const trigger = v_flex()
+    .id("sidebar-usage")
+    .w(width)
+    .h(closed.height)
+    .px(narrow ? 4 : 10)
+    .py(paddingY)
+    .gap(closed.gap)
+    .rounded(RADII.inner)
+    .bg(open ? PALETTE.raisedHover : PALETTE.raised)
+    .border(borderWidth)
+    .border_color(open ? PALETTE.lineStrong : PALETTE.line)
+    .text_size(SIZES.xs)
+    .cursor_pointer()
+    .hover((s) => s.bg(PALETTE.raisedHover).border_color(PALETTE.lineStrong))
+    .role("button")
+    .accessibility_label(`${open ? "Close" : "Show"} usage limits. Percent left:\n${words}`)
+    .tooltip(words)
+    .children(closed.programs.map(program));
+
+  return Popover.new("usage-popover")
+    .open(open)
+    .on_open_change((next) => setShared(USAGE_SHEET_KEY, next))
+    .anchor("bottom_left")
+    .trigger(trigger)
+    .content(renderUsageSheet(card, height));
+}
+
+function renderUsageSheet(card, height) {
+  const asking = askingLimits();
+  const quiet = (text) => div().text_size(SIZES.xs).text_color(PALETTE.muted).child(text);
+  const limitRow = (item, limit) =>
+    v_flex().id(`usage-limit-${item.id}-${limit.key}`).w_full().gap(4)
       .child(
-        h_flex().w_full().justify_between().gap(4)
-          .child(
-            h_flex().items_baseline().gap(4)
-              .child(div().font_semibold().text_color(PALETTE.text).child(row.label))
-              .when(Boolean(row.staleAge), (el) =>
-                el.child(div().text_size(SIZES.xs).font_family(monoFont()).text_color(PALETTE.muted).child(row.staleAge))),
-          )
-          .child(div().flex_none().whitespace_nowrap().font_family(monoFont()).text_color(PALETTE.muted)
-            .tooltip(row.id === "antigravity" ? "Today's tokens (estimated)" : "Today's tokens")
-            .child(row.tokens)),
+        h_flex().w_full().items_baseline().gap(8)
+          .child(div().flex_none().text_color(PALETTE.text).child(limit.name))
+          .child(div().flex_1().min_w(0).truncate().text_color(PALETTE.muted).child(limit.detail))
+          .child(div().flex_none().whitespace_nowrap().font_family(monoFont())
+            .text_color(usageTextColor(limit.tone)).child(limit.left)),
       )
-      .when(isOpenCode, (el) =>
-        el.when(Boolean(row.limitNotice), (line) =>
-          line.child(
-            div().font_family(monoFont()).text_color(PALETTE.danger).child(row.limitNotice),
-          ))
-          .when(Boolean(windows), (line) => line.children(windows.map(windowLine)))
-          .when(Boolean(row.goSpend) && !windows, (line) =>
-            line.child(
-              div().font_family(monoFont()).text_color(PALETTE.muted)
-                .tooltip("Estimated OpenCode Go allowance spent in this period")
-                .child(row.goSpend.label),
-            ))
-          .when(!row.limitNotice && !windows && !row.goSpend, (line) =>
-            line.child(div().font_family(monoFont()).text_color(PALETTE.muted).child("—"))))
-      .when(!isOpenCode && Boolean(row.hint), (el) =>
-        el.child(
-          div().font_family(monoFont()).text_color(PALETTE.muted).child(row.hint),
-        ))
-      .when(!isOpenCode && !row.hint && Boolean(windows), (el) =>
-        el.children(windows.map(windowLine)))
-      .when(!isOpenCode && !row.hint && !windows, (el) =>
-        el.child(
-          h_flex().w_full().gap(8).font_family(monoFont())
-            .child(percent("5h", row.five))
-            .child(percent("week", row.week)),
-        ));
-  }));
+      .child(usageBar(limit, 6));
+
+  return v_flex()
+    .id("usage-sheet")
+    .w(USAGE_SHEET_WIDTH)
+    .max_h(Math.max(160, height - 120))
+    .overflow_y_scrollbar()
+    .mb(6)
+    .p(14)
+    .gap(12)
+    .rounded(RADII.card)
+    .bg(PALETTE.surface)
+    .border(1)
+    .border_color(PALETTE.lineStrong)
+    .font_family(textFont())
+    .text_size(SIZES.xs)
+    .child(
+      h_flex().w_full().flex_none().items_center().justify_between()
+        .child(div().text_size(SIZES.title).font_bold().text_color(PALETTE.text).child("Usage limits"))
+        .child(chip({
+          id: "usage-refresh",
+          label: asking ? "Asking…" : "Refresh",
+          onClick: asking ? null : (_e, cx) => cx.spawn(() => refreshLimits()),
+        })),
+    )
+    .children(card.map((item) =>
+      v_flex().id(`usage-program-${item.id}`).w_full().flex_none().gap(8)
+        .pt(12).border_t(1).border_color(PALETTE.line)
+        .child(div().text_size(SIZES.sm).font_bold().text_color(PALETTE.text).child(item.label))
+        .when(Boolean(item.notice), (el) => el.child(div().text_color(PALETTE.danger).child(item.notice)))
+        .children(item.limits.map((limit) => limitRow(item, limit)))
+        .when(Boolean(item.problem), (el) => el.child(quiet(item.problem)))
+        .when(!item.problem && !item.notice && item.limits.length === 0, (el) => el.child(quiet("No limits known")))
+        .child(quiet(item.today))));
 }
 
 export default class HerdrControl extends View {
@@ -278,7 +293,7 @@ export default class HerdrControl extends View {
     this.catalog = CATALOG;
     this.width = null;
     this.height = null;
-    this.navHeights = { header: null, footer: null };
+    this.navHeights = { header: null, footer: null, footerRest: null, railHeader: null, railRest: null };
     this.blockedSince = new Map();
     this.confirmingApproval = null;
     this.sendingApproval = null;
@@ -296,6 +311,7 @@ export default class HerdrControl extends View {
     // The panel and full tab both own their dashboard navigation and use the same collector path.
     this.part =
       p?.part === "nav" || p?.part === "content" || p?.part === "aside" ? p.part : null;
+    if (this.part === "nav" || this.part === null) setShared(USAGE_SHEET_KEY, false);
     if (this.part === "nav") {
       setShared(SCREEN_KEY, "overview");
       setShared(VIEW_KEY, startView());
@@ -365,7 +381,7 @@ export default class HerdrControl extends View {
     } else if (command === "stream-on" || command === "stream-off") {
       this.setStreaming(command === "stream-on", cx);
     } else if (command === "usage-expand" || command === "usage-collapse") {
-      setShared(USAGE_COLLAPSED_KEY, command === "usage-collapse");
+      setShared(USAGE_SHEET_KEY, command === "usage-expand");
       cx.notify();
     } else if (typeof command === "string" && command.startsWith("goto-")) {
       const target = command.slice(5);
@@ -906,7 +922,9 @@ export default class HerdrControl extends View {
             return;
           }
           try {
-            const res = await exec(t.cmd, ["--version"], { timeout: 10000 });
+            const res = /(^|[\\/])agy(\.exe)?$/i.test(t.cmd) && hostWindow()?.platform === "windows"
+              ? { code: 0, stdout: await agyVersion() }
+              : await exec(t.cmd, ["--version"], { timeout: 10000 });
             const raw = String(res?.stdout || res?.stderr || "").trim();
             const firstLine = (raw.split(/\r?\n/)[0] || "").trim().slice(0, 80);
             if (res && res.code === 0) {
@@ -1206,8 +1224,9 @@ export default class HerdrControl extends View {
     const showReturn = !this.embeddedPanel
       && (this.part === "nav" || inControlLayout() || Boolean(live.focusedInfo?.terminal));
     const height = this.height ?? viewportHeight();
-    const { usageCollapsed, tailnetCompact } = dataModule.sidebarLayout(height);
-    const usageRows = dataModule.buildUsageRows(live.collectEntries ?? [], dashboardNow());
+    const { tailnetCompact } = dataModule.sidebarLayout(height);
+    const usage = dataModule.buildUsageCard(
+      dataModule.buildUsageRows(live.collectEntries ?? [], dashboardNow()), dashboardNow());
     const userHostText = summary.hostname ? maskUser(summary.userLine) : "—";
     const imageCount = imagesFor(imagesSnapshot().items, live.focusedInfo?.terminal).length;
 
@@ -1249,7 +1268,21 @@ export default class HerdrControl extends View {
       },
     ];
 
+    const trackHeight = (part) => ({ width, height }, cx) => {
+      if (this.navHeights[part] === height && this.navHeights[`${part}Width`] === width) return;
+      this.navHeights[part] = height;
+      this.navHeights[`${part}Width`] = width;
+      cx.notify();
+    };
+
     if (narrow) {
+      const railPadding = 12;
+      const railSpacer = 10;
+      const railGap = 6;
+      const available = dataModule.usageCardRoom({
+        height,
+        fixedHeights: [this.navHeights.railHeader, this.navHeights.railRest, 2 * railPadding + railSpacer + railGap],
+      });
       return v_flex()
         .id("nav")
         .when(this.part === "nav", (el) => el.w_full())
@@ -1262,10 +1295,12 @@ export default class HerdrControl extends View {
         .border_r(1)
         .border_color(PALETTE.line)
         .px(6)
-        .py(12)
+        .py(railPadding)
         .items_center()
         .child(
           v_flex()
+            .id("nav-rail-header")
+            .on_size_change(trackHeight("railHeader"))
             .w_full()
             .flex_none()
             .items_center()
@@ -1317,64 +1352,75 @@ export default class HerdrControl extends View {
                 ),
             ),
         )
-        .child(div().flex_1().min_h(10))
+        .child(div().flex_1().min_h(railSpacer))
         .child(
           v_flex()
             .w_full()
             .flex_none()
-            .gap(6)
+            .gap(railGap)
             .items_center()
-            .when(usageRows.length > 0, (el) => el.child(renderSidebarUsage(usageRows, true, usageCollapsed)))
+            .when(usage.length > 0, (el) => el.child(renderSidebarUsage(usage, {
+              narrow: true, available, width: 60, height,
+            })))
             .child(
-              h_flex()
-                .id("stream-switch-narrow-row")
+              v_flex()
+                .id("nav-rail-rest")
+                .on_size_change(trackHeight("railRest"))
                 .w_full()
-                .py(6)
-                .rounded(RADII.chip)
+                .flex_none()
+                .gap(railGap)
                 .items_center()
-                .justify_center()
-                .bg(streaming ? PALETTE.warnSoft : PALETTE.raised)
-                .border(1)
-                .border_color(streaming ? PALETTE.warnBorder : PALETTE.line)
-                .text_color(streaming ? PALETTE.warn : PALETTE.muted)
-                .hover((s) =>
-                  s
-                    .bg(streaming ? PALETTE.warnHover : PALETTE.raisedHover)
-                    .border_color(streaming ? PALETTE.warn : PALETTE.lineStrong)
-                    .text_color(streaming ? PALETTE.warn : PALETTE.text),
-                )
                 .child(
-                  Switch.new("stream-switch-narrow")
+                  h_flex()
+                    .id("stream-switch-narrow-row")
                     .w_full()
-                    .flex()
+                    .py(6)
+                    .rounded(RADII.chip)
                     .items_center()
                     .justify_center()
-                    .text_size(SIZES.xs)
-                    .font_bold()
+                    .bg(streaming ? PALETTE.warnSoft : PALETTE.raised)
+                    .border(1)
+                    .border_color(streaming ? PALETTE.warnBorder : PALETTE.line)
+                    .text_color(streaming ? PALETTE.warn : PALETTE.muted)
+                    .hover((s) =>
+                      s
+                        .bg(streaming ? PALETTE.warnHover : PALETTE.raisedHover)
+                        .border_color(streaming ? PALETTE.warn : PALETTE.lineStrong)
+                        .text_color(streaming ? PALETTE.warn : PALETTE.text),
+                    )
+                    .child(
+                      Switch.new("stream-switch-narrow")
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(SIZES.xs)
+                        .font_bold()
+                        .cursor_pointer()
+                        .tooltip(streaming ? "Streaming mode on" : "Turn on streaming mode")
+                        .checked(streaming)
+                        .on_change((next, cx) => this.setStreaming(next, cx))
+                        .child(streaming ? "Stream" : "Hide"),
+                    ),
+                )
+                .when(showReturn, (el) => el.child(
+                  h_flex()
+                    .id("return-terminal-narrow")
+                    .w_full()
+                    .h(34)
+                    .rounded(RADII.chip)
+                    .bg(PALETTE.raised)
+                    .border(1)
+                    .border_color(PALETTE.lineStrong)
+                    .items_center()
+                    .justify_center()
                     .cursor_pointer()
-                    .tooltip(streaming ? "Streaming mode on" : "Turn on streaming mode")
-                    .checked(streaming)
-                    .on_change((next, cx) => this.setStreaming(next, cx))
-                    .child(streaming ? "Stream" : "Hide"),
-                ),
-            )
-            .when(showReturn, (el) => el.child(
-              h_flex()
-                .id("return-terminal-narrow")
-                .w_full()
-                .h(34)
-                .rounded(RADII.chip)
-                .bg(PALETTE.raised)
-                .border(1)
-                .border_color(PALETTE.lineStrong)
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .tooltip("Back to terminal")
-                .hover((s) => s.bg(PALETTE.raisedHover).border_color(PALETTE.accent))
-                .on_click(() => this.returnToTerminal())
-                .child(iconOf("terminals", 16, PALETTE.text)),
-            )),
+                    .tooltip("Back to terminal")
+                    .hover((s) => s.bg(PALETTE.raisedHover).border_color(PALETTE.accent))
+                    .on_click(() => this.returnToTerminal())
+                    .child(iconOf("terminals", 16, PALETTE.text)),
+                )),
+            ),
         );
     }
 
@@ -1387,19 +1433,21 @@ export default class HerdrControl extends View {
     const controlsHeight = controls.topPadding + controls.borderWidth + controls.headingHeight
       + controls.buttonHeight + 2 * controls.gap + (error ? controls.errorHeight + controls.gap : 0);
     const { tabHeight, moreHeight } = dataModule.SIDEBAR_TERMINAL_METRICS;
+    const insetHeight = topPadding + bottomPadding + 2 * navGap;
+    // The terminal list comes first: the card gets what is left once the list has its reserve.
+    const available = dataModule.usageCardRoom({
+      height,
+      fixedHeights: [this.navHeights.header, controlsHeight, insetHeight, navGap, this.navHeights.footerRest],
+      listHeight: dataModule.sidebarListReserve(live.spacesList),
+    });
     const { listHeight, scroll } = dataModule.sidebarListBudget({
       height,
       headerHeight: this.navHeights.header,
       footerHeight: this.navHeights.footer,
       controlsHeight,
-      insetHeight: topPadding + bottomPadding + 2 * navGap,
+      insetHeight,
       minListHeight: live.spacesList?.some((space) => space?.tabs?.length) ? moreHeight : tabHeight,
     });
-    const trackHeight = (part) => ({ height }, cx) => {
-      if (this.navHeights[part] === height) return;
-      this.navHeights[part] = height;
-      cx.notify();
-    };
 
     return v_flex()
       .id("nav")
@@ -1515,67 +1563,77 @@ export default class HerdrControl extends View {
           .flex_none()
           .on_size_change(trackHeight("footer"))
           .gap(navGap)
-          .when(usageRows.length > 0, (el) => el.child(renderSidebarUsage(usageRows, false, usageCollapsed)))
+          .when(usage.length > 0, (el) => el.child(renderSidebarUsage(usage, {
+            available, width: this.navHeights.footerWidth ?? 212, height,
+          })))
           .child(
-            h_flex()
-              .id("stream-switch-row")
+            v_flex()
+              .id("nav-footer-rest")
+              .on_size_change(trackHeight("footerRest"))
               .w_full()
-              .h(38)
-              .px(10)
-              .rounded(RADII.inner)
-              .items_center()
-              .bg(streaming ? PALETTE.warnSoft : PALETTE.raised)
-              .border(1)
-              .border_color(streaming ? PALETTE.warnBorder : PALETTE.line)
-              .text_color(streaming ? PALETTE.warn : PALETTE.muted)
-              .hover((s) =>
-                s
-                  .bg(streaming ? PALETTE.warnHover : PALETTE.raisedHover)
-                  .border_color(streaming ? PALETTE.warn : PALETTE.lineStrong)
-                  .text_color(streaming ? PALETTE.warn : PALETTE.text),
-              )
+              .flex_none()
+              .gap(navGap)
               .child(
-                Switch.new("stream-switch")
+                h_flex()
+                  .id("stream-switch-row")
                   .w_full()
-                  .h_full()
-                  .flex()
+                  .h(38)
+                  .px(10)
+                  .rounded(RADII.inner)
                   .items_center()
-                  .justify_between()
-                  .gap(8)
-                  .cursor_pointer()
-                  .checked(streaming)
-                  .on_change((next, cx) => this.setStreaming(next, cx))
-                  .child(
-                    div()
-                      .min_w(0)
-                      .truncate()
-                      .text_size(SIZES.xs)
-                      .font_bold()
-                      .child(streaming ? "Streaming mode on" : "Streaming mode"),
+                  .bg(streaming ? PALETTE.warnSoft : PALETTE.raised)
+                  .border(1)
+                  .border_color(streaming ? PALETTE.warnBorder : PALETTE.line)
+                  .text_color(streaming ? PALETTE.warn : PALETTE.muted)
+                  .hover((s) =>
+                    s
+                      .bg(streaming ? PALETTE.warnHover : PALETTE.raisedHover)
+                      .border_color(streaming ? PALETTE.warn : PALETTE.lineStrong)
+                      .text_color(streaming ? PALETTE.warn : PALETTE.text),
                   )
                   .child(
-                    h_flex()
-                      .w(34)
-                      .h(20)
-                      .px(3)
-                      .flex_none()
-                      .rounded(RADII.pill)
+                    Switch.new("stream-switch")
+                      .w_full()
+                      .h_full()
+                      .flex()
                       .items_center()
-                      .justify_end()
-                      .when(!streaming, (el) => el.justify_start())
-                      .bg(streaming ? PALETTE.warn : PALETTE.track)
-                      .border(1)
-                      .border_color(streaming ? PALETTE.warn : PALETTE.lineStrong)
+                      .justify_between()
+                      .gap(8)
+                      .cursor_pointer()
+                      .checked(streaming)
+                      .on_change((next, cx) => this.setStreaming(next, cx))
                       .child(
                         div()
-                          .size(14)
-                          .rounded(14)
-                          .bg(streaming ? PALETTE.onAccent : PALETTE.muted),
+                          .min_w(0)
+                          .truncate()
+                          .text_size(SIZES.xs)
+                          .font_bold()
+                          .child(streaming ? "Streaming mode on" : "Streaming mode"),
+                      )
+                      .child(
+                        h_flex()
+                          .w(34)
+                          .h(20)
+                          .px(3)
+                          .flex_none()
+                          .rounded(RADII.pill)
+                          .items_center()
+                          .justify_end()
+                          .when(!streaming, (el) => el.justify_start())
+                          .bg(streaming ? PALETTE.warn : PALETTE.track)
+                          .border(1)
+                          .border_color(streaming ? PALETTE.warn : PALETTE.lineStrong)
+                          .child(
+                            div()
+                              .size(14)
+                              .rounded(14)
+                              .bg(streaming ? PALETTE.onAccent : PALETTE.muted),
+                          ),
                       ),
                   ),
-              ),
-          )
-          .child(this.renderNavTailnet(summary, tailnetCompact, showReturn)),
+              )
+              .child(this.renderNavTailnet(summary, tailnetCompact, showReturn)),
+          ),
       );
   }
 
