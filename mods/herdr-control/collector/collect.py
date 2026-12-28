@@ -3290,32 +3290,40 @@ def _asked_limits(provider, cache_dir, now, errors, home=None, fresh=False):
     return cached
 
 
-def _program_limits(provider, cache_dir, now, errors, notes, home, fresh):
-    asked = _asked_limits(provider, cache_dir, now, errors, home, fresh)
+def _program_limits(provider, cache_dir, now, errors, notes, home, fresh, *, log_only=False):
+    if log_only:
+        assert provider == "codex"
+        asked = _read_cache(cache_dir / ASK_CACHE_FILES[provider])
+        if not isinstance(asked, dict) or asked.get("version") != ASK_CACHE_VERSION:
+            asked = {}
+    else:
+        asked = _asked_limits(provider, cache_dir, now, errors, home, fresh)
     windows = _limit_windows(asked.get("windows"), asked.get("read_at"))
     reached, problem, source = asked.get("reached"), asked.get("problem"), "cli"
-    # Second sources. Claude's plugin file is live; the others count only while the program gives no answer.
+    # Codex session events and Claude plugin readings can arrive between CLI probes.
     other, at = None, None
     if provider == "claude":
         data = _fresh_limits_file(home / ".claude" / "limits-claude.json", now, 6 * 3600)
         if data:
             other, at = data.get("claude"), data["at"]
+    elif provider == "codex":
+        data = _codex_log_limits(home, cache_dir, notes)
+        at = data.get("read_at")
+        if _number(at) and (asked.get("read_at") or 0) < at <= now:
+            other = data.get("windows")
+            reached = data.get("reached") or reached
     elif problem or not windows:
-        if provider == "codex":
-            data = _codex_log_limits(home, cache_dir, notes)
-            other, at = data.get("windows"), data.get("read_at")
-            if other and at > (asked.get("read_at") or 0):
-                reached = data.get("reached")
-        else:
-            data = _fresh_limits_file(home / ".claude" / "limits.json", now, 3600)
-            if data and isinstance(data.get("agy"), dict) and isinstance(data["agy"].get("gemini"), dict):
-                at = data["at"]
-                other = {name: dict(window, group="Gemini")
-                         for name, window in data["agy"]["gemini"].items() if isinstance(window, dict)}
+        data = _fresh_limits_file(home / ".claude" / "limits.json", now, 3600)
+        if data and isinstance(data.get("agy"), dict) and isinstance(data["agy"].get("gemini"), dict):
+            at = data["at"]
+            other = {name: dict(window, group="Gemini")
+                     for name, window in data["agy"]["gemini"].items() if isinstance(window, dict)}
     other = _limit_windows(other, at)
     if other:
         source = "cli" if windows else "log" if provider == "codex" else "file"
         windows = _merge_windows(windows, other)
+        if provider == "codex" and any(w["read_at"] == at for w in windows.values()):
+            source = "log"
     return _limit_record(windows, now, source, reached, problem)
 
 
@@ -3895,6 +3903,7 @@ def main():
     parser = argparse.ArgumentParser(description="Herdr Control system and agent collector")
     parser.add_argument("--light", action="store_true", help="Collect only system, ports, and network")
     parser.add_argument("--remote", action="store_true", help="Collect host metrics for a Herdr peer")
+    parser.add_argument("--codex-log", action="store_true", help="Read only local Codex usage events and cache")
     parser.add_argument("--limits", action="store_true", help="Ask the programs for their limits now, and nothing else")
     parser.add_argument("--agy-version", action="store_true", help="Print Antigravity's version without starting it")
     args = parser.parse_args()
@@ -3912,6 +3921,11 @@ def main():
 
     errors, notes = [], []
     cache_dir = _get_cache_dir()
+
+    if args.codex_log:
+        record = _program_limits("codex", cache_dir, time.time(), errors, notes, Path.home(), False, log_only=True)
+        print(json.dumps({"version": 1, "limits": {"codex": record}}))
+        return 0
 
     if args.limits:
         out = {

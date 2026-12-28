@@ -216,7 +216,34 @@ export function startCollector(part, cx) {
   }
 
   runAll(cx);
-  const timer = cx.timer.every(COLLECT_INTERVAL_MS, (tickCx) => runAll(tickCx));
+  let lastFull = Date.now();
+  const timer = cx.timer.every(15000, (tickCx) => {
+    const now = Date.now();
+    if (Math.abs(now - lastFull) >= COLLECT_INTERVAL_MS) {
+      lastFull = now;
+      runAll(tickCx);
+      return;
+    }
+    if (isDemo() || !shouldRunCollector(part) || askingLimits() || !collectedEntry()?.result?.limits) return;
+    const run = runs.start("quick:codex");
+    if (!run) return;
+    tickCx.spawn(async () => {
+      try {
+        if (isDemo()) return;
+        const fresh = parseCollectorOutput(await runLocal(["--codex-log"], 10000), false);
+        const codex = fresh?.limits?.codex;
+        const entry = collectedEntry();
+        const limits = entry?.result?.limits;
+        if (isDemo() || !runs.touch("quick:codex", run) || !limits || !codex?.read_at ||
+            codex.read_at <= (limits.codex?.read_at ?? 0)) return;
+        writeMachineEntry("local", { ...entry.result, limits: { ...limits, codex } }, undefined, entry.error);
+      } catch {
+        // Keep the last reading. The next full run still checks the CLI.
+      } finally {
+        runs.end("quick:codex", run);
+      }
+    });
+  });
   return { timer, trigger: runAll };
 }
 

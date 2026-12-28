@@ -589,6 +589,22 @@ class CollectorTests(unittest.TestCase):
             five = self.limits(reset + 1)["codex"]["five"]
         self.assertEqual((five["remaining"], five["resets_at"], five["read_at"]), (None, None, read_at))
 
+    def test_new_codex_event_updates_a_cached_answer_without_another_question(self):
+        reset = self.now + 3000
+        question = self.ask("codex", ({"five": collect._limit_window(80, reset, 300),
+                                      "week": collect._limit_window(90, reset, 10080)}, None))
+        self.limits()
+        self.codex_log("live.jsonl", self.now + 10, {
+            "limit_id": "codex", "primary": {"used_percent": 27, "window_minutes": 300, "resets_at": reset}})
+        entry = self.limits(self.now + 15)["codex"]
+        self.assertEqual((entry["five"]["remaining"], entry["week"]["remaining"]), (73, 90))
+        self.assertEqual(entry["source"], "log")
+        with patch.object(collect, "_asked_limits", side_effect=AssertionError("unexpected CLI probe")):
+            quick = collect._program_limits("codex", self.cache, self.now + 15, [], [], self.home,
+                                            False, log_only=True)
+        self.assertEqual(quick, entry)
+        self.assertEqual(question.call_count, 1)
+
     def test_codex_log_skips_the_limit_of_another_model(self):
         window = {"used_percent": 60, "window_minutes": 300, "resets_at": self.now + 100}
         self.codex_log("a.jsonl", self.now - 60, {"limit_id": "codex", "primary": window})

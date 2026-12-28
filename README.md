@@ -208,7 +208,7 @@ The collector reads these agent sources on the machine running the full collecti
 | --- | --- | --- |
 | Claude Code | `~/.claude/projects/**/*.jsonl`, `~/.claude/limits-claude.json`; optional `claude` CLI | Token counts and model, session, time, and project metadata, the optional quota snapshot, and normalized quota windows (including a per-model weekly window) from the CLI probe |
 | OpenCode | `~/.local/share/opencode/opencode.db`, `~/.local/share/opencode/auth.json`, `~/.local/share/opencode/log/opencode.log`; optional `OPENCODE_GO_API_KEY` | Message token counts and associated metadata from SQLite, the stored Go API key when present, recent OpenCode Go quota errors and reset times from the log, and live Go quota percentages from opencode.ai when a key is found |
-| Codex | `~/.codex/sessions/**/*.jsonl` | Token-count events; rate-limit records only while the `codex` CLI gives no answer |
+| Codex | `~/.codex/sessions/**/*.jsonl` | Token-count events; newer local rate-limit events between CLI probes (checked every 15 s, no extra CLI calls) |
 | Antigravity | `~/.gemini/antigravity-cli/conversations/*.db`, `~/.gemini/antigravity-cli/cache/last_conversations.json`, `~/.claude/limits.json` | Inferred token and model metadata, recent conversation and workspace associations, and the optional Gemini quota snapshot |
 
 Agent logs, databases, and quota snapshots are read-only inputs. The collector keeps its own caches in `%LOCALAPPDATA%\herdr-control\` on Windows and `~/.cache/herdr-control/` on macOS and Linux. Herdr supplies live spaces, terminals, agents, and machine state. The dashboard also reads host metrics, listening ports, and available Tailscale, Docker, and network data.
