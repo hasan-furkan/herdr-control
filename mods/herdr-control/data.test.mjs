@@ -1429,6 +1429,39 @@ test("the collector asks again after a hanging run", async (t) => {
   }
 });
 
+test("local Codex events refresh between full runs without replacing other providers", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+  const jobs = [], calls = [];
+  let tick;
+  const cx = { timer: { every: (ms, task) => { assert.equal(ms, 15000); tick = task; } }, spawn: job => jobs.push(job()) };
+  transport.exec = async (_, args) => {
+    const quick = args.at(-1) === "--codex-log";
+    calls.push(quick);
+    const at = usageNowS + (quick ? 10 : 0);
+    const limits = { codex: { week: { ...limitOf(quick ? 38 : 50, 60), read_at: at }, read_at: at } };
+    if (!quick) limits.claude = { week: limitOf(64, 60), read_at: usageNowS };
+    return { code: 0, stdout: JSON.stringify({ version: 1, limits }) };
+  };
+  try {
+    startCollector("nav", cx);
+    await Promise.all(jobs);
+    t.mock.timers.setTime(1_015_000);
+    tick(cx);
+    await Promise.all(jobs);
+    assert.deepEqual(calls, [false, true]);
+    assert.equal(collectedEntry().result.limits.codex.week.remaining, 38);
+    assert.equal(collectedEntry().result.limits.claude.week.remaining, 64);
+    t.mock.timers.setTime(1_060_000);
+    tick(cx);
+    await Promise.all(jobs);
+    assert.deepEqual(calls, [false, true, false]);
+    assert.equal(collectedEntry().result.limits.codex.week.remaining, 38);
+  } finally {
+    transport.exec = null;
+    state.clear();
+  }
+});
+
 test("Refresh asks for the limits only and keeps the rest of the snapshot", async () => {
   const argvs = [];
   const old = { version: 1, system: { hostname: "example" }, limits: { codex: { week: limitOf(50, 60), read_at: usageNowS } } };
