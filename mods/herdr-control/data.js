@@ -73,14 +73,14 @@ const providerLimit = (value) => {
       continue;
     }
     if (key === "reached") {
-      if (record(item)) clean.reached = { until: counter(item.until) ?? null };
+      if (record(item) && (item.until === null || counter(item.until) !== undefined)) clean.reached = { until: item.until };
       continue;
     }
     if (!/^[a-z][a-z0-9_]{0,63}$/.test(key) || !record(item)) continue;
     const win = objectOf(windowFields, ["remaining"])(item);
     if (win) clean[key] = win;
   }
-  return Object.keys(clean).some((key) => key !== "read_at" && key !== "reached") ? clean : undefined;
+  return Object.keys(clean).some((key) => key !== "read_at") ? clean : undefined;
 };
 const opencodeWindow = oneOf("5-hour", "weekly", "monthly");
 const opencodeWindowStatus = oneOf("ok", "rate-limited");
@@ -322,7 +322,7 @@ export function summarizeUsageTokens(entries, from, to = from) {
   return { providers, total: available ? total : null, estimated };
 }
 
-const USAGE_PROVIDERS = [
+export const USAGE_PROVIDERS = [
   { id: "claude", label: "Claude" },
   { id: "codex", label: "Codex" },
   { id: "antigravity", label: "Antigravity" },
@@ -432,19 +432,60 @@ export function estimateOpenCodeGoSpend(entries, now = new Date(), {
   };
 }
 
-export function buildUsageRows(entries, now = new Date()) {
+export function usageMode(value) {
+  return value === "always" || value === "hidden" ? value : "auto";
+}
+
+// Choose a whole machine record. Never fill gaps with another account's windows.
+function sidebarLimits(entries, id, nowS) {
+  const candidates = entries.map(entry => entry?.result?.limits?.[id])
+    .map(value => id === "opencode" ? opencodeLimit(value) : value)
+    .filter(Boolean)
+    .sort((a, b) => (b.read_at ?? 0) - (a.read_at ?? 0));
+  const unknownResets = new Map();
+  for (const candidate of candidates) {
+    const notice = candidate.reached;
+    let usable = id === "opencode" ? notice?.resets_at > nowS
+      : notice?.until === null || notice?.until > nowS;
+    const selected = { ...candidate };
+    for (const [key, window] of Object.entries(candidate)) {
+      if (window?.remaining === undefined) continue;
+      const reset = window.resets_at;
+      if (Number.isFinite(reset) && reset <= nowS) continue;
+      // A newer explicit unknown supersedes an older value for that exact period.
+      const period = `${key}:${reset}`;
+      const readAt = candidate.read_at ?? 0;
+      if (window.remaining === null && Number.isFinite(reset) && !unknownResets.has(period)) {
+        unknownResets.set(period, readAt);
+      }
+      if (unknownResets.get(period) > readAt) selected[key] = { ...window, remaining: null };
+      else if (Number.isFinite(window.remaining)) usable = true;
+    }
+    if (usable) return selected;
+  }
+  // Always and token-only rows can still explain missing readings.
+  return candidates[0] ?? null;
+}
+
+// Only the sidebar supplies modes. Agents keeps its existing installation filter.
+export function buildUsageRows(entries, now = new Date(), sidebarModes = null) {
   const { providers } = summarizeUsageTokens(entries, localIsoDate(now));
   const nowS = now.getTime() / 1000;
   return USAGE_PROVIDERS.flatMap(({ id, label }) => {
     const installedKey = id === "antigravity" ? "agy" : id;
     const installed = entries.some((entry) => entry?.result?.installed?.[installedKey] === true);
     const installationKnown = entries.some((entry) => entry?.result?.installed && Object.hasOwn(entry.result.installed, installedKey));
-    if (installationKnown && !installed) return [];
+    const mode = sidebarModes ? usageMode(sidebarModes[id]) : null;
+    if (mode === "hidden" || (!mode && installationKnown && !installed)) return [];
     let problem = null;
     let limits = null;
     let limitNotice = null;
     let logReached = null;
-    if (id === "opencode") {
+    if (mode) {
+      limits = sidebarLimits(entries, id, nowS);
+      problem = limits?.problem;
+      if (id === "opencode" && limits?.reached?.resets_at > nowS) logReached = limits.reached;
+    } else if (id === "opencode") {
       for (const entry of entries) {
         const candidate = opencodeLimit(entry?.result?.limits?.opencode);
         if (!candidate) continue;
@@ -453,20 +494,17 @@ export function buildUsageRows(entries, now = new Date()) {
         const hasWindows = ["five", "week", "month"].some((key) => Number.isFinite(candidate[key]?.remaining));
         if (hasWindows && (!limits || (candidate.read_at ?? 0) > (limits.read_at ?? 0))) limits = candidate;
       }
-      if (logReached) {
-        const resetDate = new Date(logReached.resets_at * 1000);
-        limitNotice = `${logReached.window} limit reached · resets ${MONTHS_SHORT[resetDate.getMonth()]} ${resetDate.getDate()}`;
-      }
     } else {
       for (const entry of entries) {
         const candidate = entry?.result?.limits?.[id];
         if (candidate?.problem) problem ??= candidate.problem;
-        if (!candidate || !Object.values(candidate).some((window) => window?.remaining !== undefined)) continue;
+        if (!candidate) continue;
+        if (!Object.values(candidate).some((window) => window?.remaining !== undefined)) continue;
         if (!limits || (candidate.read_at ?? 0) > (limits.read_at ?? 0)) limits = candidate;
       }
     }
     const tokens = providers.get(id);
-    if (!installed && !limits && !tokens && !limitNotice) return [];
+    if (!mode && !installed && !limits && !tokens && !logReached) return [];
     // Between two runs a window can be reset: its number is unknown then, not full.
     const isOver = (window) => Number.isFinite(window.resets_at) && window.resets_at <= nowS;
     const hasLabel = (value) => typeof value?.label === "string" && value.label.length > 0;
@@ -513,9 +551,12 @@ export function buildUsageRows(entries, now = new Date()) {
     const countdown = fiveWindow?.countdown ?? "—";
     const staleAge = formatStaleAge(limits?.read_at, nowS);
     const until = limits?.reached?.until;
-    const reached = id !== "opencode" && limits?.reached && !(until <= nowS && until !== null)
+    const reached = id !== "opencode" && (until === null || until > nowS)
       ? { until: until ?? null } : null;
-    const goSpend = id === "opencode" ? estimateOpenCodeGoSpend(entries, now) : null;
+    const hasSignal = tokens || reached || limitNotice || windows.some((window) => Number.isFinite(window.remaining));
+    if (mode === "auto" && !hasSignal) return [];
+    const goSpend = id === "opencode" && (!mode || hasSignal)
+      ? estimateOpenCodeGoSpend(entries, now) : null;
     return [{
       id,
       label,

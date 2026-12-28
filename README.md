@@ -49,7 +49,7 @@ See [RECIPE.md](RECIPE.md) for install, update, and uninstall steps.
 - **Agents · Catalog** shows configured agents, detected installations, and optional version checks.
 - **Images** shows pictures pasted into terminals and pictures Claude Code viewed, with a viewer and a side-by-side compare. See [Images](#images).
 - **Approvals** lets you inspect blocked agents. Claude Code approvals can be approved or rejected after an inline confirmation.
-- **Sidebar Usage** keeps the 5-hour and weekly limit of every program in sight, each with a bar and the percent left, and adds a further limit once it is at 25% or below. Claude's weekly limit of a single model is always shown. In a low window each program shrinks to its tightest limit. A click opens every limit, when it comes back, and today's tokens. The layout also offers a terminal side panel with the active space's agents, ports, and approvals.
+- **Sidebar Usage** keeps the 5-hour and weekly limit of each visible provider in sight, each with a bar and the percent left, and adds a further limit once it is at 25% or below. Claude's weekly limit of a single model is always shown. In a low window each program shrinks to its tightest limit. A click opens every limit, when it comes back, and today's tokens. The layout also offers a terminal side panel with the active space's agents, ports, and approvals.
 - **Tools and Phrasebook** provide shortcuts to Herdr settings and the command palette, plus a read-only view of a Markdown phrasebook.
 
 ## Images
@@ -185,6 +185,20 @@ herdr-app do tab.new --mod herdr-control --name "Herdr Control"
 - **Limits of Claude Code, Codex and Antigravity** — The collector asks each installed program itself: a `get_usage` control request to `claude -p`, `account/rateLimits/read` to `codex app-server`, and `agy usage --json`. No message is sent and no turn is started. Each program is asked at most once every 300 s, or when you press **Refresh** in the Usage sheet. Nothing needs to be set. `HERDR_CONTROL_CLAUDE_PROBE=0`, `HERDR_CONTROL_CODEX_PROBE=0` and `HERDR_CONTROL_AGY_PROBE=0` in the app's environment switch a question off.
 - **Antigravity on Windows** — Only version 1.6.2 and newer is asked. Older versions can open the console window of their updater; the card then says "Update Antigravity to see its limits".
 - **Optional quota snapshots** — `~/.claude/limits-claude.json` supplies Claude Code quotas for up to six hours beside the numbers Claude itself gives, and `~/.claude/limits.json` supplies Antigravity's Gemini quotas for up to one hour while `agy` gives no answer. An external tool or user-managed script must write these files. Herdr Control only reads them, and this project ships no snapshot writer.
+
+### Sidebar Usage visibility
+
+Click **Usage** in the sidebar, then **Providers** next to **Refresh**. Choose a setting for Claude, Codex, Antigravity and OpenCode independently.
+
+- **Auto** (default) shows a provider with tokens recorded today, a current quota reading or an active limit notice. Free usage counts. Installation alone does not qualify.
+- **Always** keeps a provider visible even without data. A dash means the value is unknown.
+- **Hidden** removes the provider from the card and its details. If all providers disappear, click **Usage** to reopen the controls.
+
+With several machines, the sidebar uses the newest reading with a current quota or active notice for each provider. It keeps that machine's limits together. A newer unknown reading for the same limit and reset time prevents an older percentage from reappearing.
+
+Choices persist locally and affect only the sidebar. Collection, **Refresh**, the 15-second Codex updates and the Agents screen continue as before. Visibility does not indicate a subscription.
+
+To try the controls with synthetic data, enable demo mode and open **Usage → Providers**. Hide all four, reopen **Usage**, then choose **Always** for one provider. Demo uses the same local preferences, so restore your choices afterward. For an isolated simulation with in-memory storage, run `node --test --test-name-pattern="demo Usage settings" mods/herdr-control/data.test.mjs`.
 
 ### OpenCode Go quota
 

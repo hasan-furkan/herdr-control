@@ -84,6 +84,35 @@ const SCREEN_STORAGE_KEY = "herdr-control.screen";
 const STREAM_STORAGE_KEY = "herdr-control.stream";
 const USAGE_SHEET_KEY = "herdr-control.usageSheet";
 const USAGE_SHEET_WIDTH = 340;
+const USAGE_SETTINGS_KEY = "herdr-control.usageSettings";
+const usageModeKey = (id) => `herdr-control.usageVisibility.${id}`;
+
+function setUsageMode(id, mode) {
+  const key = usageModeKey(id);
+  try {
+    localStorage.setItem(key, mode);
+  } catch {
+    // Keep the choice for this session when storage is unavailable.
+  }
+  setShared(key, mode);
+}
+
+function usageSettings() {
+  return v_flex().id("usage-settings").w_full().flex_none().gap(6)
+    .child(div().text_color(PALETTE.muted).child("Auto shows usage today or a current limit."))
+    .children(dataModule.USAGE_PROVIDERS.map(({ id, label }) => {
+      const current = dataModule.usageMode(shared(usageModeKey(id)));
+      return h_flex().w_full().items_center().gap(4)
+        .child(div().flex_1().min_w(0).truncate().text_color(PALETTE.text).child(label))
+        .children(["Auto", "Always", "Hidden"].map((name) => {
+          const mode = name.toLowerCase();
+          return chip({
+            id: `usage-${id}-${mode}`, label: name, active: current === mode, px: 7,
+            onClick: () => setUsageMode(id, mode),
+          }).role("button").accessibility_label(`${label} ${name}${current === mode ? ", selected" : ""}`);
+        }));
+    }));
+}
 // The columns of the closed Usage card; its bars take the rest.
 const USAGE_NAME_WIDTH = 64;
 const USAGE_LABEL_WIDTH = 44;
@@ -115,9 +144,11 @@ const usageBar = ({ remaining, tone }, height) => horizontalBar({
 /** Always in sight: each program with its limits by name. A click opens the sheet upwards. */
 function renderSidebarUsage(card, { narrow = false, available, width, height }) {
   const open = shared(USAGE_SHEET_KEY) === true;
-  const closed = dataModule.fitUsageCard(card, available, { narrow });
-  const words = dataModule.describeUsage(card);
   const { paddingY, borderWidth, textHeight, rowGap, rail } = dataModule.USAGE_CARD_METRICS;
+  const closed = dataModule.fitUsageCard(card, available, { narrow }) ?? {
+    programs: [], gap: 0, height: textHeight + 2 * (paddingY + borderWidth),
+  };
+  const words = dataModule.describeUsage(card) || "Usage · Manage providers";
   const text = (child, color) => div().h(textHeight).line_height(`${textHeight}px`)
     .text_color(color).child(child);
   const percent = (row) => text(row.value, usageTextColor(row.tone))
@@ -161,8 +192,9 @@ function renderSidebarUsage(card, { narrow = false, available, width, height }) 
     .cursor_pointer()
     .hover((s) => s.bg(PALETTE.raisedHover).border_color(PALETTE.lineStrong))
     .role("button")
-    .accessibility_label(`${open ? "Close" : "Show"} usage limits. Percent left:\n${words}`)
+    .accessibility_label(`${open ? "Close" : "Show"} usage limits and provider settings.\n${words}`)
     .tooltip(words)
+    .when(!card.length, (el) => el.child(text(narrow ? "Usage" : words, PALETTE.text)))
     .children(closed.programs.map(program));
 
   return Popover.new("usage-popover")
@@ -175,6 +207,7 @@ function renderSidebarUsage(card, { narrow = false, available, width, height }) 
 
 function renderUsageSheet(card, height) {
   const asking = askingLimits();
+  const settings = shared(USAGE_SETTINGS_KEY) === true;
   const quiet = (text) => div().text_size(SIZES.xs).text_color(PALETTE.muted).child(text);
   const limitRow = (item, limit) =>
     v_flex().id(`usage-limit-${item.id}-${limit.key}`).w_full().gap(4)
@@ -205,11 +238,17 @@ function renderUsageSheet(card, height) {
       h_flex().w_full().flex_none().items_center().justify_between()
         .child(div().text_size(SIZES.title).font_bold().text_color(PALETTE.text).child("Usage limits"))
         .child(chip({
+          id: "usage-providers", label: "Providers", active: settings,
+          onClick: () => setShared(USAGE_SETTINGS_KEY, !settings),
+        }))
+        .child(chip({
           id: "usage-refresh",
           label: asking ? "Asking…" : "Refresh",
           onClick: asking ? null : (_e, cx) => cx.spawn(() => refreshLimits()),
         })),
     )
+    .when(settings, (el) => el.child(usageSettings()))
+    .when(!card.length && !settings, (el) => el.child(quiet("No providers shown. Choose Providers to manage.")))
     .children(card.map((item) =>
       v_flex().id(`usage-program-${item.id}`).w_full().flex_none().gap(8)
         .pt(12).border_t(1).border_color(PALETTE.line)
@@ -334,6 +373,16 @@ export default class HerdrControl extends View {
         savedStream = localStorage.getItem(STREAM_STORAGE_KEY) === "1";
       } catch {}
       setShared(STREAM_KEY, savedStream);
+    }
+
+    for (const { id } of dataModule.USAGE_PROVIDERS) {
+      const key = usageModeKey(id);
+      if (shared(key) != null) continue;
+      let saved;
+      try {
+        saved = localStorage.getItem(key);
+      } catch {}
+      setShared(key, dataModule.usageMode(saved));
     }
 
     const savedRange = shared(RANGE_KEY);
@@ -1225,8 +1274,9 @@ export default class HerdrControl extends View {
       && (this.part === "nav" || inControlLayout() || Boolean(live.focusedInfo?.terminal));
     const height = this.height ?? viewportHeight();
     const { tailnetCompact } = dataModule.sidebarLayout(height);
-    const usage = dataModule.buildUsageCard(
-      dataModule.buildUsageRows(live.collectEntries ?? [], dashboardNow()), dashboardNow());
+    const now = dashboardNow();
+    const modes = Object.fromEntries(dataModule.USAGE_PROVIDERS.map(({ id }) => [id, shared(usageModeKey(id))]));
+    const usage = dataModule.buildUsageCard(dataModule.buildUsageRows(live.collectEntries ?? [], now, modes), now);
     const userHostText = summary.hostname ? maskUser(summary.userLine) : "—";
     const imageCount = imagesFor(imagesSnapshot().items, live.focusedInfo?.terminal).length;
 
@@ -1359,9 +1409,9 @@ export default class HerdrControl extends View {
             .flex_none()
             .gap(railGap)
             .items_center()
-            .when(usage.length > 0, (el) => el.child(renderSidebarUsage(usage, {
+            .child(renderSidebarUsage(usage, {
               narrow: true, available, width: 60, height,
-            })))
+            }))
             .child(
               v_flex()
                 .id("nav-rail-rest")
@@ -1563,9 +1613,9 @@ export default class HerdrControl extends View {
           .flex_none()
           .on_size_change(trackHeight("footer"))
           .gap(navGap)
-          .when(usage.length > 0, (el) => el.child(renderSidebarUsage(usage, {
+          .child(renderSidebarUsage(usage, {
             available, width: this.navHeights.footerWidth ?? 212, height,
-          })))
+          }))
           .child(
             v_flex()
               .id("nav-footer-rest")
