@@ -1188,6 +1188,88 @@ const usageCard = (limits, installed = {}) => buildUsageCard(buildUsageRows([
 ], usageNow), usageNow);
 const limitOf = (remaining, minutes, extra = {}) => ({ remaining, resets_at: usageNowS + minutes * 60, read_at: usageNowS, ...extra });
 
+test("sidebar Auto uses today's tokens even for free models, never installation or history alone", () => {
+  const entries = [{ result: {
+    installed: { claude: true, codex: true, agy: false, opencode: false },
+    limits: { claude: { problem: "not signed in" } },
+    usage: { days: [
+      { provider: "claude", date: "2026-11-19", input: 20 },
+      { provider: "codex", date: "2026-11-20", input: 0 },
+      { provider: "antigravity", date: "2026-11-20", output: 3 },
+      { provider: "opencode", date: "2026-11-20", model: "fixture-free", input: 5, cost: 0 },
+    ] },
+  } }];
+  const rows = (modes) => buildUsageRows(entries, usageNow, modes);
+  assert.deepEqual(rows({}).map(({ id, tokens }) => [id, tokens]),
+    [["antigravity", "~3 tok"], ["opencode", "5 tok"]]);
+  assert.deepEqual(rows({ claude: true, opencode: ["hidden"] }), rows({}));
+  assert.deepEqual(rows({ claude: "always", antigravity: "hidden", opencode: "hidden" }).map(r => r.id), ["claude"]);
+  assert.deepEqual(rows().map(r => r.id), ["claude", "codex"], "Agents is unchanged");
+  const [absent] = buildUsageCard(buildUsageRows([{ result: { usage: { days: [] } } }], usageNow,
+    { opencode: "always" }), usageNow);
+  assert.deepEqual([absent.today, absent.line.value, absent.limits], ["— today", "—", []]);
+});
+
+test("sidebar Auto expires quotas and notices, including standalone blocks", () => {
+  const result = validateCollectorResult({ version: 1, limits: {
+    claude: { week_model: groupWeek(100, "Model") },
+    codex: { reached: { until: usageNowS + 60 } },
+    antigravity: { five: limitOf(0, 1) },
+    opencode: { reached: { window: "weekly", resets_at: usageNowS + 60 } },
+  } });
+  const ids = (minutes, modes = {}) => buildUsageRows([{ result }],
+    new Date(usageNow.getTime() + minutes * 60000), modes).map(row => row.id);
+  assert.deepEqual(ids(0), ["claude", "codex", "antigravity", "opencode"]);
+  assert.deepEqual(ids(0, { codex: "hidden", claude: "hidden" }), ["antigravity", "opencode"]);
+  assert.deepEqual(ids(1), ["claude"]);
+  assert.deepEqual(ids(4000), []);
+  assert.deepEqual(ids(4000, { codex: "always" }), ["codex"]);
+});
+
+test("demo Usage settings survive restart and remain reachable with every provider hidden", () => {
+  const cx = { spawn() {}, notify() {}, timer: { every() {} } };
+  const saved = new Map([["herdr-control.usageVisibility.codex", "invalid"]]);
+  const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+    getItem: key => saved.get(key), setItem: (key, value) => saved.set(key, value),
+  } });
+  function start(part = "panel") {
+    state.clear();
+    setDemo(true);
+    const panel = new HerdrControl();
+    panel.init({ part }, cx);
+    return id => renderedElement(panel.render(cx), id);
+  }
+  try {
+    let get = start();
+    get("usage-popover").actions.on_open_change(true, cx);
+    get("usage-providers").actions.on_click(null, cx);
+    assert.match(renderedText(get("usage-codex-auto")), /selected/);
+    for (const id of ["claude", "codex", "antigravity", "opencode"]) {
+      get(`usage-${id}-hidden`).actions.on_click(null, cx);
+      assert.equal(get(`usage-program-${id}`), null);
+    }
+    assert.equal(get("sidebar-usage").layout.height, 34);
+    get = start("nav");
+    assert.equal(get("sidebar-usage").layout.height, 34);
+    assert.doesNotMatch(renderedText(get("sidebar-usage")), /Claude|Codex|Antigravity|OpenCode/);
+    get("usage-popover").actions.on_open_change(true, cx);
+    get("usage-providers").actions.on_click(null, cx);
+    get("usage-codex-always").actions.on_click(null, cx);
+    assert.ok(get("usage-refresh"));
+    assert.ok(get("usage-program-codex"));
+    assert.equal(get("usage-program-claude"), null);
+    assert.equal(saved.get("herdr-control.usageVisibility.codex"), "always");
+    localStorage.setItem = () => { throw new Error("storage unavailable"); };
+    get("usage-claude-auto").actions.on_click(null, cx);
+    assert.ok(get("usage-program-claude"));
+  } finally {
+    if (original) Object.defineProperty(globalThis, "localStorage", original);
+    else delete globalThis.localStorage;
+    state.clear();
+  }
+});
+
 const closedRows = (item) => item.rows.map(({ label, value, tone }) => [label, value, tone]);
 const groupWeek = (remaining, group) => limitOf(remaining, 4000, { window_minutes: 10080, group });
 
@@ -1384,6 +1466,55 @@ test("a program without numbers says why in a few words", () => {
     [[["5h", "—", "unknown"], ["week", "—", "unknown"]], "Not signed in", []]);
   assert.equal(describeUsage([codex]), "Codex · 5h — · week — · Not signed in");
   assert.deepEqual(usageCard({ codex: null }, { codex: false }), []);
+});
+
+const machineQuota = (id, age, limits) => ({
+  result: validateCollectorResult({ version: 1, limits: { [id]: { read_at: usageNowS - age, ...limits } } }),
+});
+
+test("sidebar Auto selects one newest usable machine while Agents keeps the newest reading", () => {
+  const first = machineQuota("claude", 10, { week: limitOf(64, 10) });
+  const unknown = machineQuota("claude", 1, { five: { remaining: null } });
+  const older = machineQuota("claude", 20, { five: limitOf(15, 20) });
+  for (const entries of [[first, unknown], [unknown, older, first], [first, older, unknown]]) {
+    const [row] = buildUsageRows(entries, usageNow, {});
+    assert.equal(row?.week, 64);
+    assert.deepEqual(row.windows.map(w => w.key), ["week"]);
+    assert.equal(buildUsageRows(entries, usageNow)[0].week, null);
+  }
+  const block = machineQuota("claude", 5, { reached: { until: usageNowS + 60 } });
+  const [blocked] = buildUsageRows([first, block, unknown], usageNow, {});
+  assert.ok(blocked.reached);
+  assert.equal(blocked.windows, undefined);
+  assert.equal(buildUsageRows([first, block, unknown], new Date(usageNow.getTime() + 60000), {})[0].week, 64);
+});
+
+test("sidebar fallback never revives expired or superseded windows", () => {
+  const old = machineQuota("codex", 10, { five: limitOf(60, 10), week: limitOf(30, 0) });
+  const reset = machineQuota("codex", 1, { five: limitOf(null, 10) });
+  assert.deepEqual(buildUsageRows([old, reset], usageNow, {}), []);
+  const distinct = machineQuota("codex", 2, { five: limitOf(25, 20) });
+  assert.equal(buildUsageRows([reset, distinct], usageNow, {})[0].five, 25);
+  assert.deepEqual(buildUsageRows([old], new Date(usageNow.getTime() + 600000), {}), []);
+  const other = machineQuota("codex", 15, { five: limitOf(80, 10), week: limitOf(40, 100) });
+  const [row] = buildUsageRows([other, reset], usageNow, {});
+  assert.deepEqual([row.five, row.week], [null, 40]);
+  assert.equal(other.result.limits.codex.five.remaining, 80);
+});
+
+test("sidebar OpenCode selects one API or log record without borrowing another machine's windows", () => {
+  const api = machineQuota("opencode", 10, { week: limitOf(52, 10) });
+  const expired = machineQuota("opencode", 1, { five: limitOf(0, 0, { status: "rate-limited" }) });
+  const log = machineQuota("opencode", 5, { reached: { window: "monthly", resets_at: usageNowS + 60 } });
+  assert.equal(buildUsageRows([api, expired], usageNow, {})[0]?.week, 52);
+  assert.equal(buildUsageRows([api, expired], usageNow)[0].week, null);
+  const [row] = buildUsageRows([api, expired, log], usageNow, {});
+  assert.equal(row.reachedKey, "month");
+  assert.equal(row.windows, undefined);
+  const newer = machineQuota("opencode", 2, { five: limitOf(0, 5, { status: "rate-limited" }) });
+  const [limited] = buildUsageRows([log, newer, expired], usageNow, {});
+  assert.match(limited.limitNotice, /5h limit reached/);
+  assert.equal(limited.reachedKey, undefined);
 });
 
 test("the freshest machine supplies the numbers of a program", () => {
