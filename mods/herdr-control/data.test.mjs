@@ -369,8 +369,9 @@ test("the demo sidebar reserves space for its bottom cards before fitting termin
       }[form]);
       const sheet = renderedText(renderedElement(view, "usage-sheet"));
       assert.match(sheet, /5 hours\nback in 2h 30m\n74% left/);
+      assert.equal(sheet.match(/Last read (?:\d{4}-\d{2}-\d{2} )?\d{2}:\d{2}:\d{2}/g)?.length, 4);
       assert.match(sheet, /Week, Fable\n/);
-      assert.match(sheet, /Week, Claude and GPT\nback in .* · read 4\dm ago\n18% left/);
+      assert.match(sheet, /Week, Claude and GPT\n+18% left\nback in .* · read 4\dm ago/);
       assert.match(sheet, /week limit reached · resets in 2d/);
       assert.match(sheet, /Week\nback in 2d \(.*\)\nused up/);
       assert.ok(renderedElement(view, "stream-switch-row"));
@@ -1560,17 +1561,60 @@ test("the collector asks again after a hanging run", async (t) => {
   }
 });
 
-test("local Codex events refresh between full runs without replacing other providers", async (t) => {
+test("Usage shows the latest local measurement, never a polling or reset time", () => {
+  const limits = {
+    claude: { five: limitOf(50, 30, { read_at: usageNowS - 1 }), week: limitOf(40, 80, { read_at: usageNowS - 3600 }) },
+    codex: { five: limitOf(23, 40, { read_at: usageNowS - 86400 }) },
+    antigravity: { problem: "offline" },
+    opencode: { five: { remaining: 75 }, read_at: usageNowS - 10 },
+  };
+  const rows = buildUsageRows([{ result: { limits } }], usageNow, { antigravity: "always" });
+  const card = buildUsageCard(rows, usageNow);
+  assert.deepEqual(card.map(item => item.measured), ["11:59:59", "2026-11-19 12:00:00", "—", "11:59:50"]);
+  assert.match(card[0].limits[1].detail, /read 1h ago/);
+  assert.equal(usageCard({ opencode: { reached: { window: "weekly", resets_at: usageNowS + 60 } } })[0].measured, "—");
+});
+
+test("late local files cannot undo a CLI block or redate repeated windows", () => {
+  const previous = { limits: {
+    codex: { cli_at: 20, read_at: 20, reached: { until: null }, week: { remaining: 50, read_at: 20 } },
+    claude: { read_at: 20, five: { remaining: 40, read_at: 20, resets_at: 900 } },
+  } };
+  const fresh = { limits: {
+    codex: { cli_at: 10, read_at: 30, week: { remaining: 90, read_at: 10 }, five: { remaining: 23, read_at: 30 } },
+    claude: { read_at: 30, five: { remaining: 40, read_at: 30, resets_at: 900, snapshot: true } },
+  } };
+  const { limits } = keepNewerLimits(previous, fresh, { quick: true, nowS: 31 });
+  assert.equal(limits.codex.week.remaining, 50);
+  assert.equal(limits.codex.five.remaining, 23);
+  assert.deepEqual(limits.codex.reached, { until: null });
+  assert.equal(limits.claude.read_at, 20);
+  assert.deepEqual(keepNewerLimits(previous, {}, { baseline: {} }).limits, previous.limits);
+});
+
+test("an expired Gemini snapshot yields to the original CLI measurement", () => {
+  const entry = (at, remaining, snapshot) => ({ limits: { antigravity: {
+    cli_at: 10, read_at: at, five: { read_at: at, remaining, snapshot, group: "Gemini" },
+  } } });
+  const latest = entry(50, 20, true);
+  const cli = entry(10, 40, false);
+  assert.deepEqual(keepNewerLimits(latest, cli, { nowS: 3649 }), latest);
+  assert.deepEqual(keepNewerLimits(latest, cli, { nowS: 3650 }), cli);
+});
+
+test("local files refresh three providers between full runs and leave OpenCode alone", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
   const jobs = [], calls = [];
   let tick;
   const cx = { timer: { every: (ms, task) => { assert.equal(ms, 15000); tick = task; } }, spawn: job => jobs.push(job()) };
   transport.exec = async (_, args) => {
-    const quick = args.at(-1) === "--codex-log";
+    const quick = args.at(-1) === "--local-limits";
     calls.push(quick);
     const at = usageNowS + (quick ? 10 : 0);
     const limits = { codex: { week: { ...limitOf(quick ? 38 : 50, 60), read_at: at }, read_at: at } };
-    if (!quick) limits.claude = { week: limitOf(64, 60), read_at: usageNowS };
+    limits.claude = { week: limitOf(quick ? 61 : 64, 60, { read_at: at }), read_at: at };
+    limits.antigravity = { five: limitOf(quick ? 40 : 72, 60, { read_at: at, group: "Gemini" }), read_at: at };
+    if (!quick) limits.opencode = { week: limitOf(99, 60), read_at: usageNowS };
     return { code: 0, stdout: JSON.stringify({ version: 1, limits }) };
   };
   try {
@@ -1581,7 +1625,9 @@ test("local Codex events refresh between full runs without replacing other provi
     await Promise.all(jobs);
     assert.deepEqual(calls, [false, true]);
     assert.equal(collectedEntry().result.limits.codex.week.remaining, 38);
-    assert.equal(collectedEntry().result.limits.claude.week.remaining, 64);
+    assert.equal(collectedEntry().result.limits.claude.week.remaining, 61);
+    assert.equal(collectedEntry().result.limits.antigravity.five.remaining, 40);
+    assert.equal(collectedEntry().result.limits.opencode.week.remaining, 99);
     t.mock.timers.setTime(1_060_000);
     tick(cx);
     await Promise.all(jobs);

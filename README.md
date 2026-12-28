@@ -184,9 +184,13 @@ herdr-app do tab.new --mod herdr-control --name "Herdr Control"
 - **OpenCode Go quota** — The collector finds a Go API key in OpenCode's local credential store, or uses `OPENCODE_GO_API_KEY` when set. See [OpenCode Go quota](#opencode-go-quota) for the lookup order, the one host that receives the key, and how to turn the local lookup off.
 - **Limits of Claude Code, Codex and Antigravity** — The collector asks each installed program itself: a `get_usage` control request to `claude -p`, `account/rateLimits/read` to `codex app-server`, and `agy usage --json`. No message is sent and no turn is started. Each program is asked at most once every 300 s, or when you press **Refresh** in the Usage sheet. Nothing needs to be set. `HERDR_CONTROL_CLAUDE_PROBE=0`, `HERDR_CONTROL_CODEX_PROBE=0` and `HERDR_CONTROL_AGY_PROBE=0` in the app's environment switch a question off.
 - **Antigravity on Windows** — Only version 1.6.2 and newer is asked. Older versions can open the console window of their updater; the card then says "Update Antigravity to see its limits".
-- **Optional quota snapshots** — `~/.claude/limits-claude.json` supplies Claude Code quotas for up to six hours beside the numbers Claude itself gives, and `~/.claude/limits.json` supplies Antigravity's Gemini quotas for up to one hour while `agy` gives no answer. An external tool or user-managed script must write these files. Herdr Control only reads them, and this project ships no snapshot writer.
+- **Optional quota snapshots** — The Claude plugin writes `~/.claude/limits-claude.json` (valid for six hours). An external writer can supply Antigravity's Gemini group in `~/.claude/limits.json` (valid for one hour). A newer reading can update a window between CLI probes. Other model groups keep their own CLI readings.
+
+The local collector checks those files and recent Codex sessions on the existing 15-second schedule. It reads up to 24 recent session files and compares event timestamps. A session outside that set or a scan that reaches its time budget can miss an update. These checks make no provider calls. OpenCode Go keeps its 60-second API interval.
 
 ### Sidebar Usage visibility
+
+In the expanded sheet, **Last read** shows the newest quota measurement for that provider in local time, including the date for earlier days. A dash means the measurement time is unknown. A log-only OpenCode notice supplies a reset time but no quota measurement. Older windows show their own times or ages. Refreshing the panel does not advance a cached reading.
 
 Click **Usage** in the sidebar, then **Providers** next to **Refresh**. Choose a setting for Claude, Codex, Antigravity and OpenCode independently.
 

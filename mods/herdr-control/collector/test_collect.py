@@ -605,6 +605,54 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(quick, entry)
         self.assertEqual(question.call_count, 1)
 
+    def test_codex_append_with_frozen_directory_metadata(self):
+        def event(used):
+            return {"primary": {"used_percent": used, "window_minutes": 300, "resets_at": self.now + 500}}
+
+        files = []
+        for i in range(9):
+            path = self.codex_log(f"{i}.jsonl", self.now - i - 30, event(10))
+            os.utime(path, (self.now - i, self.now - i))
+            files.append((str(path), path.stat().st_size, path.stat().st_mtime_ns))
+        with patch.object(collect, "_iter_recent_files", return_value=files):
+            self.assertEqual(self.limits()["codex"]["five"]["remaining"], 90)
+            for i in (2, 8):
+                path = self.codex_log(f"{i}.jsonl", self.now + i, event(20 + i))
+                os.utime(path, (self.now - i, self.now - i))
+                with patch.object(collect, "_read_codex_limits", wraps=collect._read_codex_limits) as read:
+                    entry = self.limits(self.now + i)["codex"]
+                    self.assertEqual(read.call_count, 1)
+                self.assertEqual((entry["five"]["remaining"], entry["read_at"]), (80 - i, self.now + i))
+            self.codex_log("0.jsonl", self.now - 1, event(99))
+            self.assertEqual(self.limits(self.now + 10)["codex"]["read_at"], self.now + 8)
+
+    def test_local_files_keep_cli_groups_times_and_explicit_blocks(self):
+        reset = self.now + 500
+        base = collect._limit_window(80, reset, 300)
+        for provider in collect.ASK_PROGRAMS:
+            windows = {"five": base, "week_extra": collect._limit_window(42, reset, 10080, "Extra")}
+            collect._write_json_atomic(self.cache / collect.ASK_CACHE_FILES[provider], {
+                "version": collect.ASK_CACHE_VERSION, "windows": windows, "read_at": self.now,
+                "reached": {"until": None} if provider == "codex" else None})
+        snapshot = {"five": dict(base, remaining=60, read_at=self.now + 5),
+                    "week_extra": dict(base, remaining=1), "week": dict(base, read_at=self.now + 100)}
+        self.write_json(".claude/limits-claude.json", {"at": self.now + 9, "claude": snapshot})
+        self.write_json(".claude/limits.json", {"at": self.now + 9, "agy": {"gemini": snapshot}})
+        self.codex_log("live.jsonl", self.now + 5, {"primary": {
+            "used_percent": 40, "window_minutes": 300, "resets_at": reset}})
+        with patch.object(collect, "_asked_limits", side_effect=AssertionError("unexpected CLI probe")):
+            for provider in collect.ASK_PROGRAMS:
+                entry = collect._program_limits(provider, self.cache, self.now + 10, [], [], self.home,
+                                                False, log_only=True)
+                self.assertEqual((entry["five"]["remaining"], entry["read_at"]), (60, self.now + 5))
+                self.assertEqual(entry["week_extra"]["read_at"], self.now)
+                self.assertEqual(entry["week_extra"]["group"], "Extra")
+                self.assertIsNone(entry["week"])
+                if provider == "antigravity":
+                    self.assertEqual(entry["five"]["group"], "Gemini")
+                if provider == "codex":
+                    self.assertEqual(entry["reached"], {"until": None})
+
     def test_codex_log_skips_the_limit_of_another_model(self):
         window = {"used_percent": 60, "window_minutes": 300, "resets_at": self.now + 100}
         self.codex_log("a.jsonl", self.now - 60, {"limit_id": "codex", "primary": window})
@@ -1091,7 +1139,7 @@ class CollectorTests(unittest.TestCase):
         self.write_json(".claude/limits-claude.json", {"at": self.now - 6 * 3600 + 1, "claude": limits})
         self.write_json(".claude/limits.json", {"at": self.now - 3599, "agy": {"gemini": limits}})
         data = self.limits()
-        self.assertEqual(data["claude"]["five"], {"remaining": 87.0, "resets_at": None, "read_at": self.now - 6 * 3600 + 1})
+        self.assertEqual(data["claude"]["five"], {"remaining": 87.0, "resets_at": None, "read_at": self.now - 6 * 3600 + 1, "snapshot": True})
         self.assertEqual((data["antigravity"]["source"], data["antigravity"]["five"]["group"]), ("file", "Gemini"))
         self.assertEqual(self.limits(self.now + 1), dict.fromkeys(collect.LIMIT_PROVIDERS))
 

@@ -214,10 +214,11 @@ function renderUsageSheet(card, height) {
       .child(
         h_flex().w_full().items_baseline().gap(8)
           .child(div().flex_none().text_color(PALETTE.text).child(limit.name))
-          .child(div().flex_1().min_w(0).truncate().text_color(PALETTE.muted).child(limit.detail))
+          .child(div().flex_1().min_w(0).truncate().text_color(PALETTE.muted).child(limit.separateDetail ? "" : limit.detail))
           .child(div().flex_none().whitespace_nowrap().font_family(monoFont())
             .text_color(usageTextColor(limit.tone)).child(limit.left)),
       )
+      .when(limit.separateDetail, (el) => el.child(quiet(limit.detail)))
       .child(usageBar(limit, 6));
 
   return v_flex()
@@ -250,9 +251,11 @@ function renderUsageSheet(card, height) {
     .when(settings, (el) => el.child(usageSettings()))
     .when(!card.length && !settings, (el) => el.child(quiet("No providers shown. Choose Providers to manage.")))
     .children(card.map((item) =>
-      v_flex().id(`usage-program-${item.id}`).w_full().flex_none().gap(8)
+      v_flex().id(`usage-program-${item.id}`).w_full().flex_none().gap(7)
         .pt(12).border_t(1).border_color(PALETTE.line)
-        .child(div().text_size(SIZES.sm).font_bold().text_color(PALETTE.text).child(item.label))
+        .child(h_flex().w_full().items_baseline().justify_between()
+          .child(div().text_size(SIZES.sm).font_bold().text_color(PALETTE.text).child(item.label))
+          .child(quiet("Last read " + item.measured).font_family(monoFont())))
         .when(Boolean(item.notice), (el) => el.child(div().text_color(PALETTE.danger).child(item.notice)))
         .children(item.limits.map((limit) => limitRow(item, limit)))
         .when(Boolean(item.problem), (el) => el.child(quiet(item.problem)))
