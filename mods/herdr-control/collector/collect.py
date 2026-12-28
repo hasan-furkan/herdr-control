@@ -2433,61 +2433,84 @@ def _codex_blocked(windows):
     return _reached({name: window for name, window in windows.items() if "group" not in window}) or {"until": None}
 
 
-def _read_codex_limits(files, budget):
-    """The newest record of the main limit, dated by its own line and not by the file."""
-    best = None
-    try:
-        for path, _, mtime_ns in files:
-            try:
-                for line in _newest_log_lines(path, CODEX_LIMIT_TAIL_BYTES, budget):
-                    if '"rate_limits"' not in line:
-                        continue
-                    try:
-                        entry = json.loads(line)
-                        limits = _find_rate_limits(entry)
-                    except (ValueError, RecursionError):
-                        continue
-                    if limits is None or limits.get("limit_id") not in (None, "codex"):
-                        continue
-                    windows, blocked = _codex_windows(limits)
-                    if not windows:
-                        continue
-                    at = _parse_iso_to_epoch(entry.get("timestamp") if isinstance(entry, dict) else None)[0]
-                    at = at or mtime_ns / 1e9
-                    if best is None or at > best["read_at"]:
-                        reached = _codex_blocked(windows) if blocked else None
-                        best = {"windows": windows, "read_at": at, "reached": reached}
-                    break
-            except OSError:
-                continue
-    except _ScanExpired:
-        budget.notes.append("limits.codex: scan time limit reached")
-    return best
+def _read_codex_limits(path, budget, now):
+    """Read an append-only log backwards. Never date a measurement by file activity."""
+    raced = False
+    for line in _newest_log_lines(path, CODEX_LIMIT_TAIL_BYTES, budget):
+        if '"rate_limits"' not in line:
+            continue
+        try:
+            entry = json.loads(line)
+            limits = _find_rate_limits(entry)
+            at = _parse_iso_to_epoch(entry.get("timestamp") if isinstance(entry, dict) else None)[0]
+        except (ValueError, RecursionError, OverflowError, OSError):
+            continue
+        if not at or at <= 0 or limits is None or limits.get("limit_id") not in (None, "codex"):
+            continue
+        if at > now:
+            # A writer raced the start of this run. Retry this file on the next tick.
+            raced = True
+            continue
+        windows, blocked = _codex_windows(limits)
+        if windows:
+            reached = _codex_blocked(windows) if blocked else None
+            return {"windows": windows, "read_at": at, "reached": reached}, raced
+    return None, raced
 
 
-CODEX_LIMITS_CACHE_VERSION = 3
+CODEX_LIMITS_CACHE_VERSION = 4
 
 
-def _codex_log_limits(home, cache_dir, notes):
-    """Fallback for a Codex that does not answer: what its session logs saw last."""
+def _codex_log_limits(home, cache_dir, notes, now):
+    """Cache each bounded tail separately. Directory sizes can lag open Windows writers."""
     budget = _ScanBudget("limits.codex", notes)
-    try:
-        files = heapq.nlargest(5, _iter_recent_files(home / ".codex" / "sessions", ".jsonl", 0, budget),
-                               key=lambda item: item[2])
-    except _ScanExpired:
-        notes.append("limits.codex: scan time limit reached")
-        return {}
-    if not files:
-        return {}
     path = cache_dir / "codex-limits.json"
     cached = _read_cache(path)
-    newest_file, size, mtime_ns = files[0]
-    newest = [_cache_key("codex", newest_file), size, mtime_ns]
-    if isinstance(cached, dict) and cached.get("version") == CODEX_LIMITS_CACHE_VERSION and cached.get("newest") == newest:
-        return cached.get("data") or {}
-    data = _read_codex_limits(files, budget)
-    _write_json_atomic(path, {"version": CODEX_LIMITS_CACHE_VERSION, "newest": newest, "data": data})
-    return data or {}
+    old = cached.get("files") if isinstance(cached, dict) and cached.get("version") == CODEX_LIMITS_CACHE_VERSION else None
+    old = old if isinstance(old, dict) else {}
+    records = {}
+    best = {}
+    try:
+        files = heapq.nlargest(24, _iter_recent_files(home / ".codex" / "sessions", ".jsonl", 0, budget),
+                               key=lambda item: item[2])
+        for filename, _, _ in files:
+            budget.check()
+            key = _cache_key("codex", filename)
+            record = old.get(key)
+            try:
+                with _open_input(filename) as fh:
+                    info = os.fstat(fh.fileno())
+                    stamp = [info.st_dev, info.st_ino, fh.seek(0, os.SEEK_END), info.st_mtime_ns]
+                if not isinstance(record, dict) or record.get("stamp") != stamp:
+                    data, raced = _read_codex_limits(filename, budget, now)
+                    # Appending an older event or a long non-quota tail cannot undo a reading.
+                    previous = record.get("data") if isinstance(record, dict) else None
+                    prior_stamp = record.get("stamp") if isinstance(record, dict) else None
+                    if (isinstance(prior_stamp, list) and len(prior_stamp) == 4 and
+                            prior_stamp[:2] == stamp[:2] and stamp[2] > prior_stamp[2] and
+                            isinstance(previous, dict) and _number(previous.get("read_at")) and
+                            (not data or previous["read_at"] > data["read_at"])):
+                        data = previous
+                    record = {"stamp": None if raced else stamp, "data": data}
+            except OSError:
+                # Keep the previous signature so a transient failure is retried.
+                if not isinstance(record, dict):
+                    continue
+            records[key] = record
+            data = record.get("data")
+            if isinstance(data, dict) and _number(data.get("read_at")) and best.get("read_at", 0) < data["read_at"] <= now:
+                best = data
+    except _ScanExpired:
+        notes.append("limits.codex: scan time limit reached")
+        if not records:
+            return {}
+        for key, record in old.items():
+            if len(records) >= 24:
+                break
+            records.setdefault(key, record)
+    if records != old:
+        _write_json_atomic(path, {"version": CODEX_LIMITS_CACHE_VERSION, "files": records})
+    return best
 
 
 OPENCODE_QUOTA_RE = re.compile(r"\bOpenCode Go usage limit reached\b", re.IGNORECASE)
@@ -3292,12 +3315,15 @@ def _asked_limits(provider, cache_dir, now, errors, home=None, fresh=False):
 
 def _program_limits(provider, cache_dir, now, errors, notes, home, fresh, *, log_only=False):
     if log_only:
-        assert provider == "codex"
-        asked = _read_cache(cache_dir / ASK_CACHE_FILES[provider])
+        command = ASK_PROGRAMS[provider][0]
+        disabled = os.environ.get(f"HERDR_CONTROL_{command.upper()}_PROBE", "").strip() == "0"
+        asked = None if disabled else _read_cache(cache_dir / ASK_CACHE_FILES[provider])
         if not isinstance(asked, dict) or asked.get("version") != ASK_CACHE_VERSION:
             asked = {}
     else:
         asked = _asked_limits(provider, cache_dir, now, errors, home, fresh)
+    if not _number(asked.get("read_at")) or not 0 < asked["read_at"] <= now:
+        asked = {"problem": asked.get("problem")}
     windows = _limit_windows(asked.get("windows"), asked.get("read_at"))
     reached, problem, source = asked.get("reached"), asked.get("problem"), "cli"
     # Codex session events and Claude plugin readings can arrive between CLI probes.
@@ -3307,24 +3333,49 @@ def _program_limits(provider, cache_dir, now, errors, notes, home, fresh, *, log
         if data:
             other, at = data.get("claude"), data["at"]
     elif provider == "codex":
-        data = _codex_log_limits(home, cache_dir, notes)
+        data = _codex_log_limits(home, cache_dir, notes, now)
         at = data.get("read_at")
         if _number(at) and (asked.get("read_at") or 0) < at <= now:
             other = data.get("windows")
-            reached = data.get("reached") or reached
-    elif problem or not windows:
+            if not reached or (reached.get("until") or now + 1) <= now:
+                reached = data.get("reached")
+    else:
         data = _fresh_limits_file(home / ".claude" / "limits.json", now, 3600)
         if data and isinstance(data.get("agy"), dict) and isinstance(data["agy"].get("gemini"), dict):
             at = data["at"]
-            other = {name: dict(window, group="Gemini")
-                     for name, window in data["agy"]["gemini"].items() if isinstance(window, dict)}
-    other = _limit_windows(other, at)
+            other = data["agy"]["gemini"]
+    if provider != "codex" and isinstance(other, dict):
+        ttl = 3600 if provider == "antigravity" else 6 * 3600
+        local = {}
+        for name in ("five", "week"):
+            item = other.get(name)
+            if not isinstance(item, dict):
+                continue
+            stamp = item.get("read_at", at)
+            left = item.get("remaining")
+            reset = item.get("resets_at")
+            group = "Gemini" if provider == "antigravity" else None
+            if (not _number(stamp) or not now - ttl < stamp <= at or
+                    not _number(left) or not 0 <= left <= 100 or
+                    (reset is not None and (not _number(reset) or reset <= now)) or
+                    item.get("group") not in (None, group)):
+                continue
+            known = windows.get(name)
+            if known and (stamp <= known["read_at"] or
+                          (not reset and not known["resets_at"] and left >= known["remaining"])):
+                continue
+            local[name] = dict(_limit_window(left, reset, group=group), read_at=stamp, snapshot=True)
+        other = local
+    else:
+        other = _limit_windows(other, at)
     if other:
-        source = "cli" if windows else "log" if provider == "codex" else "file"
         windows = _merge_windows(windows, other)
-        if provider == "codex" and any(w["read_at"] == at for w in windows.values()):
-            source = "log"
-    return _limit_record(windows, now, source, reached, problem)
+        if max(w["read_at"] for w in windows.values()) > (asked.get("read_at") or 0):
+            source = "log" if provider == "codex" else "file"
+    result = _limit_record(windows, now, source, reached, problem)
+    if result and asked.get("read_at"):
+        result["cli_at"] = asked["read_at"]
+    return result
 
 
 def collect_limits(cache_dir, errors, home=None, now=None, *, notes=None, fresh=False):
@@ -3903,7 +3954,7 @@ def main():
     parser = argparse.ArgumentParser(description="Herdr Control system and agent collector")
     parser.add_argument("--light", action="store_true", help="Collect only system, ports, and network")
     parser.add_argument("--remote", action="store_true", help="Collect host metrics for a Herdr peer")
-    parser.add_argument("--codex-log", action="store_true", help="Read only local Codex usage events and cache")
+    parser.add_argument("--local-limits", action="store_true", help="Read only local quota files and caches")
     parser.add_argument("--limits", action="store_true", help="Ask the programs for their limits now, and nothing else")
     parser.add_argument("--agy-version", action="store_true", help="Print Antigravity's version without starting it")
     args = parser.parse_args()
@@ -3922,9 +3973,16 @@ def main():
     errors, notes = [], []
     cache_dir = _get_cache_dir()
 
-    if args.codex_log:
-        record = _program_limits("codex", cache_dir, time.time(), errors, notes, Path.home(), False, log_only=True)
-        print(json.dumps({"version": 1, "limits": {"codex": record}}))
+    if args.local_limits:
+        now = time.time()
+        limits = {}
+        for provider in ASK_PROGRAMS:
+            try:
+                limits[provider] = _program_limits(provider, cache_dir, now, errors, notes, Path.home(),
+                                                   False, log_only=True)
+            except Exception as exc:
+                errors.append(f"limits.{provider}: {type(exc).__name__}")
+        print(json.dumps({"version": 1, "limits": limits, "errors": errors, "notes": notes}))
         return 0
 
     if args.limits:

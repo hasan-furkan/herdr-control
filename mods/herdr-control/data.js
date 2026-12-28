@@ -61,13 +61,13 @@ const windowLabel = (value) => typeof value === "string" && value.length <= 32 ?
 const remainingPercent = (value) => value === null ? null : percent(value);
 const windowFields = {
   remaining: remainingPercent, resets_at: counter, window_minutes: counter, read_at: counter,
-  label: windowLabel, group: windowLabel,
+  label: windowLabel, group: windowLabel, snapshot: boolean,
 };
 const providerLimit = (value) => {
   if (!record(value)) return undefined;
   const clean = {};
   for (const [key, item] of Object.entries(value)) {
-    if (key === "read_at") { clean.read_at = counter(item); continue; }
+    if (key === "read_at" || key === "cli_at") { clean[key] = counter(item); continue; }
     if (key === "problem") {
       if (boundedString(item)) clean.problem = item.slice(0, 64);
       continue;
@@ -80,7 +80,7 @@ const providerLimit = (value) => {
     const win = objectOf(windowFields, ["remaining"])(item);
     if (win) clean[key] = win;
   }
-  return Object.keys(clean).some((key) => key !== "read_at") ? clean : undefined;
+  return Object.keys(clean).some((key) => key !== "read_at" && key !== "cli_at") ? clean : undefined;
 };
 const opencodeWindow = oneOf("5-hour", "weekly", "monthly");
 const opencodeWindowStatus = oneOf("ok", "rate-limited");
@@ -202,12 +202,47 @@ export function validateCollectorResult(value, { remote = false } = {}) {
   return Object.keys(sections).length > 0 || errors?.length > 0 || notes?.length > 0 ? clean : null;
 }
 
-/** A regular run that started before a "Refresh" must not bring the older numbers back. */
-export function keepNewerLimits(previous, next) {
-  if (!next?.limits || !previous?.limits) return next;
+/** Merge only within a machine. A late run can have a newer file and an older CLI answer. */
+export function keepNewerLimits(previous, next, { quick = false, baseline = previous, nowS = Date.now() / 1000 } = {}) {
+  if (!previous?.limits || !next) return next;
   const limits = { ...next.limits };
   for (const [id, old] of Object.entries(previous.limits)) {
-    if (limits[id] && (old?.read_at ?? 0) > (limits[id].read_at ?? 0)) limits[id] = old;
+    if (!old) continue;
+    const incoming = limits[id];
+    const changed = old.read_at > (baseline?.limits?.[id]?.read_at ?? 0);
+    if (!incoming || id === "opencode") {
+      if (quick || changed || (incoming && old.read_at > (incoming.read_at ?? 0))) limits[id] = old;
+      continue;
+    }
+    // A snapshot that has aged out must not override a CLI fallback forever.
+    const ttl = id === "antigravity" ? 3600 : 6 * 3600;
+    const expired = window => window?.snapshot && nowS - window.read_at >= ttl;
+    const cliDelta = (old.cli_at ?? 0) - (incoming.cli_at ?? 0);
+    const delta = (old.read_at ?? 0) - (incoming.read_at ?? 0);
+    const preferOld = cliDelta > 0 || (cliDelta === 0 && (delta > 0 || (quick && delta === 0)) &&
+      !Object.values(old).some(expired));
+    const merged = { ...(preferOld ? old : incoming) };
+    const other = preferOld ? incoming : old;
+    for (const [key, value] of Object.entries(other)) {
+      if (value?.remaining === undefined || expired(value)) continue;
+      const current = merged[key];
+      if (!current) {
+        if (quick || changed || value.read_at > (merged.cli_at ?? merged.read_at ?? 0)) merged[key] = value;
+        continue;
+      }
+      const otherAt = value.read_at ?? other.read_at ?? 0;
+      const currentAt = current.read_at ?? merged.read_at ?? 0;
+      if (otherAt > currentAt) merged[key] = value;
+      // Idle plugins periodically rewrite remembered values. Preserve the actual reading.
+      const prior = old[key], fresh = incoming[key];
+      if (fresh.snapshot && !expired(prior) && prior.remaining != null && prior.read_at < fresh.read_at &&
+          (prior.resets_at ?? Infinity) > fresh.read_at &&
+          Math.abs((fresh.resets_at ?? prior.resets_at ?? 0) - (prior.resets_at ?? 0)) <= 300 &&
+          fresh.remaining >= prior.remaining) merged[key] = prior;
+    }
+    const times = Object.values(merged).filter(w => w?.remaining !== undefined).map(w => w.read_at ?? merged.read_at);
+    if (times.length && times.every(Number.isFinite)) merged.read_at = Math.max(...times);
+    limits[id] = merged;
   }
   return { ...next, limits };
 }
@@ -672,23 +707,34 @@ function closedUsageRows(row) {
 const effectiveRemaining = (window) =>
   window.status === "rate-limited" && window.remaining !== null ? 0 : window.remaining;
 
+function measurementTime(at, now) {
+  const date = new Date(at * 1000);
+  if (!(at > 0 && date <= now)) return "—";
+  const day = localIsoDate(date);
+  const prefix = day === localIsoDate(now) ? "" : day + " ";
+  return prefix + formatClock(date).hhmm + ":" + String(date.getSeconds()).padStart(2, "0");
+}
+
 /** The Usage card: the rows of each program for the closed card, and every limit for the sheet. */
 export function buildUsageCard(rows, now = new Date()) {
   const nowS = now.getTime() / 1000;
   return rows.map((row) => {
+    const latest = Math.max(0, ...(row.windows ?? []).map(w => w.read_at ?? 0));
     const limits = (row.windows ?? []).map((window) => {
       const remaining = effectiveRemaining(window);
       const tone = limitTone(remaining);
       const age = formatStaleAge(window.read_at, nowS);
+      const earlier = window.read_at < latest;
       return {
         key: window.key,
         name: window.name,
         remaining,
         tone,
+        separateDetail: Boolean(age || earlier),
         left: tone === "unknown" ? "unknown" : tone === "out" ? "used up" : `${remaining}% left`,
         detail: [
           tone === "unknown" ? "was reset, not asked since" : comesBack(window.resets_at, nowS, { clock: tone === "out" }),
-          age ? `read ${age}` : null,
+          age ? `read ${age}` : earlier ? "read " + measurementTime(window.read_at, now) : null,
         ].filter(Boolean).join(" · "),
       };
     });
@@ -696,6 +742,7 @@ export function buildUsageCard(rows, now = new Date()) {
     return {
       id: row.id,
       label: row.label,
+      measured: measurementTime(latest, now),
       ...closedUsageRows(row),
       notice: row.limitNotice ?? (row.reached ? `Used up${back ? `, ${back}` : ""}` : null),
       problem: row.problem ? row.problem[0].toUpperCase() + row.problem.slice(1) : null,

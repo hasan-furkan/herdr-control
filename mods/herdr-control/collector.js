@@ -119,12 +119,13 @@ export function askingLimits() {
 /** Ask the programs for their limits now, whatever the regular run is doing. */
 export async function refreshLimits() {
   if (isDemo() || askingLimits()) return;
+  const baseline = collected();
   setShared(ASKING_KEY, Date.now());
   try {
     const fresh = parseCollectorOutput(await runLocal(["--limits"], LIMITS_TIMEOUT_MS), false);
     const entry = storedMachines().local;
     if (!fresh?.limits || isDemo()) return;
-    const result = { ...(entry?.result ?? fresh), limits: keepNewerLimits(entry?.result, fresh).limits, installed: fresh.installed ?? entry?.result?.installed };
+    const result = { ...(entry?.result ?? fresh), limits: keepNewerLimits(entry?.result, fresh, { baseline }).limits, installed: fresh.installed ?? entry?.result?.installed };
     writeMachineEntry("local", result, undefined, entry?.error);
   } catch {
     // The old numbers stay, with their own times.
@@ -159,6 +160,7 @@ export function startCollector(part, cx) {
   async function collectOne(machineName) {
     if (isDemo()) return;
     const key = machineKey(machineName);
+    const baseline = collectedFor(machineName);
     const run = runs.start(key);
     if (!run) return;
 
@@ -178,7 +180,7 @@ export function startCollector(part, cx) {
             rememberedPython.set(key, candidate);
             writeMachineEntry(
               key,
-              keepNewerLimits(collectedEntry(machineName)?.result, attempt.result),
+              keepNewerLimits(collectedEntry(machineName)?.result, attempt.result, { baseline }),
               attempt.result ? Date.now() : null,
               attempt.result ? null : INVALID_COLLECTOR_RESULT,
             );
@@ -224,23 +226,24 @@ export function startCollector(part, cx) {
       runAll(tickCx);
       return;
     }
-    if (isDemo() || !shouldRunCollector(part) || askingLimits() || !collectedEntry()?.result?.limits) return;
-    const run = runs.start("quick:codex");
+    if (isDemo() || !shouldRunCollector(part) || askingLimits() || !collectedEntry()?.result) return;
+    const run = runs.start("quick:limits");
     if (!run) return;
     tickCx.spawn(async () => {
       try {
         if (isDemo()) return;
-        const fresh = parseCollectorOutput(await runLocal(["--codex-log"], 10000), false);
-        const codex = fresh?.limits?.codex;
+        const fresh = parseCollectorOutput(await runLocal(["--local-limits"], 10000), false);
         const entry = collectedEntry();
-        const limits = entry?.result?.limits;
-        if (isDemo() || !runs.touch("quick:codex", run) || !limits || !codex?.read_at ||
-            codex.read_at <= (limits.codex?.read_at ?? 0)) return;
-        writeMachineEntry("local", { ...entry.result, limits: { ...limits, codex } }, undefined, entry.error);
+        if (isDemo() || askingLimits() || !runs.touch("quick:limits", run) ||
+            !entry?.result || !fresh?.limits) return;
+        const { limits } = keepNewerLimits(entry.result, fresh, { quick: true });
+        if (JSON.stringify(limits) !== JSON.stringify(entry.result.limits)) {
+          writeMachineEntry("local", { ...entry.result, limits }, undefined, entry.error);
+        }
       } catch {
         // Keep the last reading. The next full run still checks the CLI.
       } finally {
-        runs.end("quick:codex", run);
+        runs.end("quick:limits", run);
       }
     });
   });
