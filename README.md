@@ -56,7 +56,7 @@ See [RECIPE.md](RECIPE.md) for install, update, and uninstall steps.
 
 The Images screen and the rail card collect pictures per terminal, so you can find a screenshot again without leaving Herdr.
 
-- **Images pasted with Herdr** appear without setup. Herdr stores each image it pastes into a terminal, and the mod picks it up.
+- **Images Herdr stores for a terminal** appear without setup. On Linux, Herdr 0.1.21 hands a paste into a local terminal to the program and stores nothing, so there the plugin below is needed.
 - **Images pasted straight into Claude Code** need one install step, the optional plugin `herdr-images`, because Claude Code reads the clipboard itself and Herdr never sees the file. The same plugin records **images Claude Code reads**.
 
 ```sh
@@ -81,9 +81,13 @@ Herdr's paste folder, by platform:
 | Windows | `%LOCALAPPDATA%\herdr-core\<session>\files\<terminal>` |
 | Linux and macOS | `${XDG_STATE_HOME:-~/.local/state}/herdr-core/<session>/files/<terminal>` |
 
-`<session>` is `HC_SESSION`, default `default`. The panel was tested on Windows. The Linux state folder was confirmed, but the panel was not run there. macOS is not tested.
+`<session>` is `HC_SESSION`, default `default`. The panel was tested on Windows and Linux. macOS is not tested.
 
-Thumbnails are made with Windows' built-in image library, `sips` on macOS, and ImageMagick or Pillow on Linux when available. Without a working tool the original is shown. On Windows, `webp` images show the original.
+When Claude Code runs in the focused terminal and no image has arrived from it, the panel says whether `herdr-images` is missing. For that the scanner reads Claude Code's list of installed plugins (`plugins/installed_plugins.json` in its config folder), nothing else there.
+
+Thumbnails are made with Windows' built-in image library, `sips` on macOS, and ImageMagick or Pillow on Linux when available (Pillow also takes over what ImageMagick cannot read). Without a working tool the original is shown. On Windows, `webp` images show the original.
+
+Tested on Linux with Kubuntu 26.04 (Plasma 6.6, Wayland), Herdr 0.1.21 and Claude Code 2.1.358: PNG, JPEG and WebP pasted with Ctrl+V, several in one prompt, a screenshot copied in Spectacle, an image file dropped from Dolphin, images Claude Code reads, and the card, screen, viewer and compare. On Wayland, Claude Code needs `wl-clipboard` to read an image from the clipboard. An image file copied in Dolphin and pasted arrives as a `file://` address, not as a picture; drop the file instead. X11, other desktops and ImageMagick itself were not tested on Linux.
 
 ## Requirements
 

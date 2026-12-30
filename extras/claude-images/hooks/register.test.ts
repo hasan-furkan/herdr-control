@@ -22,7 +22,8 @@ test("an image read writes one event", async ($, on) => {
   await $.tool.call({ tool: "Read", file_path: "C:/shots/a.PNG" });
   await clock.settle();
   expect(writes.length).toBe(1);
-  expect(writes[0].path).toMatch(/^C:\/Cache\/herdr-control\/image-events\/1800000000000-[0-9a-f]{8}\.json$/);
+  // Off Windows the test kit puts its working folder in front of a drive path.
+  expect(writes[0].path).toMatch(/(^|\/)C:\/Cache\/herdr-control\/image-events\/1800000000000-[0-9a-f]{8}\.json$/);
   expect(JSON.parse(writes[0].text)).toEqual({
     v: 1,
     at: 1_800_000_000_000,

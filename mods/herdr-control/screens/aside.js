@@ -7,7 +7,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { renderApprovalItem } from "./approvals.js";
 import { collectSpacePorts, formatDurationMs, machineFromAddress } from "./spaces.js";
-import { HIDDEN_LINE, displayName, imageKey, imagesFor, isRemoteTerminal, pluginHint, sizeLabel, timeLabel } from "../images.js";
+import { HIDDEN_LINE, displayName, imageKey, imagesFor, isRemoteTerminal, pluginEmptyState, pluginHint, sizeLabel, timeLabel } from "../images.js";
 import { KIND_LABELS, pictureBox } from "./images.js";
 
 const RAIL_IMAGES = 6;
@@ -388,13 +388,17 @@ function renderImagesCard({ ui, palette, images, terminal, now, streaming, onOpe
     ]));
   }
 
-  const hint = pluginHint({ terminal, items: images?.items, agentsList, terminalsList, streaming });
-  const hintLine = hint
+  const hint = pluginHint({ terminal, items: images?.items, agentsList, terminalsList, streaming, plugin: images?.plugin });
+  // Without pictures the empty state itself carries the hint.
+  const emptyHint = shown.length === 0 ? pluginEmptyState(hint) : null;
+  const hintLine = hint && !emptyHint
     ? div().id("aside-images-hint").w_full().max_h(36).overflow_hidden().text_size(SIZES.xs).text_color(PALETTE.muted).child(hint)
     : null;
 
   const body = streaming
     ? railEmpty({ ui, palette, icon: "images", title: HIDDEN_LINE, description: `${mine.length} in this terminal` })
+    : emptyHint
+      ? div().id("aside-images-hint").w_full().child(railEmpty({ ui, palette, icon: "images", ...emptyHint }))
     : shown.length === 0
       ? railEmpty({
           ui,
@@ -404,7 +408,7 @@ function renderImagesCard({ ui, palette, images, terminal, now, streaming, onOpe
           description: remote
             ? "This terminal runs on another machine. Only images on this computer are shown."
             : terminal
-              ? "Paste an image into this terminal, or let an agent view one."
+              ? "Images pasted into Claude Code or opened by it appear here."
               : "No terminal is focused.",
         })
       : v_flex().w_full().gap(8).children(rows);

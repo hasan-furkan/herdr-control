@@ -48,6 +48,7 @@ STORE_FILE_RE = re.compile(r"^[0-9a-f]{16}(\.thumb|\.view)?\.(png|jpg|gif|webp|b
 COPY_RE = re.compile(r"^claude-paste-(\d+-[0-9a-f]{8})\.(png|jpg|gif|webp)$")
 COPY_DONE_SECONDS = 600
 TMP_PREFIX = ".tmp-"
+PLUGIN_NAME = "herdr-images"
 
 
 class ImageError(Exception):
@@ -85,6 +86,26 @@ def default_event_dir():
             return None
         return os.path.join(base, "herdr-control", "image-events")
     return os.path.join(os.path.expanduser("~"), ".cache", "herdr-control", "image-events")
+
+
+def plugin_state():
+    """Whether Claude Code has the herdr-images plugin: "installed", "missing" or None (unknown).
+
+    Reads only Claude Code's list of installed plugins. None also when Claude
+    Code has no folder here.
+    """
+    base = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".claude")
+    if not os.path.isdir(base):
+        return None
+    try:
+        with open(os.path.join(base, "plugins", "installed_plugins.json"), "r", encoding="utf-8") as f:
+            plugins = json.load(f)["plugins"]
+        found = any(name.startswith(PLUGIN_NAME + "@") and entry for name, entry in plugins.items())
+    except FileNotFoundError:
+        return "missing"
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    return "installed" if found else "missing"
 
 
 def makedirs_private(path):
@@ -411,27 +432,60 @@ class PillowResizer:
         self.Image = __import__("PIL.Image", fromlist=["Image"])
 
     def make(self, src, jobs, orient=1):
-        results = []
+        results = [False] * len(jobs)
         try:
+            from PIL import ImageOps
+
             with self.Image.open(src) as im:
                 im.load()
-                from PIL import ImageOps
-
-                base = ImageOps.exif_transpose(im).convert("RGBA")
+                base = self._eight_bit(im)
+                # Largest first: each smaller picture is made from the one before,
+                # so a huge source is never copied at full size.
+                for idx in sorted(range(len(jobs)), key=lambda i: -jobs[i][1]):
+                    dst, edge = jobs[idx]
+                    base.thumbnail((edge, edge), self.Image.LANCZOS)
+                    # thumbnail() keeps the source's EXIF, so turn a copy each time.
+                    ImageOps.exif_transpose(base).save(dst, "PNG")
+                    results[idx] = True
         except Exception:
-            return [False] * len(jobs)
-        for dst, edge in jobs:
-            try:
-                copy = base.copy()
-                copy.thumbnail((edge, edge), self.Image.LANCZOS)
-                copy.save(dst, "PNG")
-                results.append(True)
-            except Exception:
-                results.append(False)
+            pass
         return results
+
+    def _eight_bit(self, im):
+        """`im` in a mode that resizes smoothly and saves as an 8-bit PNG."""
+        if im.mode.startswith("I"):
+            # 16-bit gray: a plain convert() clips everything above 255 to white.
+            exif = im.getexif()
+            out = im.convert("I").point(lambda v: v * (1 / 257)).convert("L")
+            out.info["exif"] = exif.tobytes()
+            return out
+        if im.mode in ("L", "RGB", "RGBA") and "transparency" not in im.info:
+            return im
+        return im.convert("RGBA")
 
     def close(self):
         pass
+
+
+class ChainResizer:
+    """Try each resizer in turn for the pictures the one before could not make."""
+
+    def __init__(self, resizers):
+        self.resizers = resizers
+
+    def make(self, src, jobs, orient=1):
+        results = [False] * len(jobs)
+        for resizer in self.resizers:
+            left = [i for i, ok in enumerate(results) if not ok]
+            if not left:
+                break
+            for i, ok in zip(left, resizer.make(src, [jobs[i] for i in left], orient)):
+                results[i] = ok
+        return results
+
+    def close(self):
+        for resizer in self.resizers:
+            resizer.close()
 
 
 class NoResizer:
@@ -453,7 +507,11 @@ def pick_resizer():
             for exe in ("magick", "convert"):
                 found = shutil.which(exe)
                 if found:
-                    return CommandResizer("magick", found)
+                    # An ImageMagick without a format, or with a tight policy, leaves it to Pillow.
+                    try:
+                        return ChainResizer([CommandResizer("magick", found), PillowResizer()])
+                    except ImportError:
+                        return CommandResizer("magick", found)
         return PillowResizer()
     except Exception:
         return NoResizer()
@@ -941,6 +999,7 @@ def make_output(state, paste_dir, event_dir, errors, more=False):
         "version": VERSION,
         "paste_dir": paste_dir if paste_dir and os.path.isdir(paste_dir) else None,
         "event_dir": event_dir,
+        "plugin": plugin_state(),
         "items": items,
         "errors": errors,
         "more": more,
