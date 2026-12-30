@@ -81,7 +81,7 @@ Herdr's paste folder, by platform:
 | Windows | `%LOCALAPPDATA%\herdr-core\<session>\files\<terminal>` |
 | Linux and macOS | `${XDG_STATE_HOME:-~/.local/state}/herdr-core/<session>/files/<terminal>` |
 
-`<session>` is `HC_SESSION`, default `default`. The panel was tested on Windows. The Linux state folder was confirmed, but the panel was not run there. macOS is not tested.
+`<session>` is `HC_SESSION`, default `default`. The panel was tested on Windows and Linux. macOS is not tested.
 
 When Claude Code runs in the focused terminal and no image has arrived from it, the panel says whether `herdr-images` is missing. For that the scanner reads Claude Code's list of installed plugins (`plugins/installed_plugins.json` in its config folder), nothing else there.
 
