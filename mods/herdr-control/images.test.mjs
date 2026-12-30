@@ -89,6 +89,7 @@ const {
   IMAGES_KEY, MAX_IMAGES, validateScan, validateImageItem, imagesFor, splitByKind, groupByTerminal, timeLabel,
   sizeLabel, imagePath, toggleCompare, compareItems, sectionLimits, fitBox, sideBySide, pickFile, stepImage,
   terminalLabel, startImages, imagesSnapshot, isRemoteTerminal, pluginHint, PLUGIN_HINT,
+  PLUGIN_MISSING_HINT, PLUGIN_INSTALLED_HINT, pluginEmptyState,
 } = images;
 
 const hex = (n) => n.toString(16).padStart(16, "0");
@@ -479,7 +480,7 @@ test("the screen shows one hero, both sections, and falls back to all terminals 
 
 test("the screen explains what to do when there are no images", () => {
   const text = renderedText(renderImages(demoProps({ snapshot: { items: [], error: null } })));
-  assert.match(text, /Paste an image into this terminal/);
+  assert.match(text, /Images pasted into Claude Code appear here/);
   assert.match(text, /herdr-images/);
   assert.match(text, /No images yet/);
 });
@@ -758,4 +759,41 @@ test("the screen and the rail show the plugin hint only while it applies", () =>
   assert.equal(has(rail(only(herdrPaste), { streaming: true }), "aside-images-hint"), 0);
   assert.equal(has(rail({ items: [], error: null }), "aside-images-hint"), 1);
   assert.equal(has(rail(only(herdrPaste), { focusedInfo: { terminal: null } }), "aside-images-hint"), 0);
+});
+
+test("validateScan keeps only the known plugin states", () => {
+  assert.equal(validateScan(scanOutput([], { plugin: "missing" })).plugin, "missing");
+  assert.equal(validateScan(scanOutput([], { plugin: "installed" })).plugin, "installed");
+  for (const plugin of [undefined, null, true, "other"]) assert.equal(validateScan(scanOutput([], { plugin })).plugin, null);
+});
+
+test("plugin hint: names a missing plugin, and does not ask to install an installed one", () => {
+  assert.equal(pluginHint(hintArgs({ plugin: "missing" })), PLUGIN_MISSING_HINT);
+  assert.equal(pluginHint(hintArgs({ plugin: "installed" })), PLUGIN_INSTALLED_HINT);
+  assert.doesNotMatch(PLUGIN_INSTALLED_HINT, /[Ii]nstall /);
+  // A session started with its own copy of the plugin reports pictures although the list says "missing".
+  const viewed = rawItem(2, { terminal: "t1", kind: "viewed", path: "/x/a.png" });
+  assert.equal(pluginHint(hintArgs({ plugin: "missing", items: [viewed] })), null);
+  assert.equal(pluginEmptyState(null), null);
+});
+
+test("with nothing recorded yet the rail and the screen give the missing plugin as the reason", () => {
+  const demo = getDemoData();
+  const claude = "t-claude";
+  const agentsList = [{ address: claude, program: { key: "claude", name: "Claude Code" } }];
+  const rail = (plugin, terminal = claude) => renderedText(renderAside({
+    ui, palette, jump() {}, maskHost: (x) => x, maskPath: (x) => x, streaming: false, collectEntries: [], localEntry: null,
+    spacesList: demo.spacesList, agentsList, terminalsList: [], focusedInfo: { terminal }, images: { items: [], error: null, plugin },
+  }));
+  assert.match(rail("missing"), /Images plugin not installed/);
+  assert.match(rail("missing"), /Install it \(see README\), then run \/reload-plugins/);
+  assert.doesNotMatch(rail("installed"), /Install it|not installed/);
+  assert.match(rail("installed"), /\/reload-plugins/);
+  assert.match(rail(null), /if it is missing/);
+  assert.doesNotMatch(rail("missing", "t-shell"), /plugin/i);
+
+  const screen = renderImages(demoProps({
+    snapshot: { items: [], error: null, plugin: "missing" }, focusTerminal: claude, agentsList, terminalsList: [],
+  }));
+  assert.match(renderedText(collect(screen, (el) => el.elementId === "images-plugin-hint")[0]), /only with the herdr-images plugin/);
 });

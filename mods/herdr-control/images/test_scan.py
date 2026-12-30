@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 import zlib
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import scan  # noqa: E402
@@ -85,6 +86,16 @@ class Base(unittest.TestCase):
                 p = os.path.join(base, f)
                 out[p] = os.stat(p).st_mtime_ns
         return out
+
+
+class FileResizer(scan.NoResizer):
+    """Writes a small file for every job, on every platform."""
+
+    def make(self, src, jobs, orient=1):
+        for dst, _ in jobs:
+            with open(dst, "wb") as f:
+                f.write(make_png(4, 4))
+        return [True] * len(jobs)
 
 
 class ScanTests(Base):
@@ -404,7 +415,7 @@ class ReviewFixTests(Base):
         old = scan.STORE_MAX_BYTES
         try:
             self.add_paste("t1", 800, 800)
-            first = self.run_scan(resizer=scan.GdiPlus() if sys.platform == "win32" else scan.NoResizer())
+            first = self.run_scan(resizer=FileResizer())
             self.assertNotIn("store", first["items"][0])
             with open(os.path.join(self.store, "index.json"), encoding="utf-8") as f:
                 rec = json.load(f)["items"][0]
@@ -803,6 +814,101 @@ class PluginPasteTests(Base):
         self.assertTrue(os.path.exists(keepme))
         p = scan.plan(scan.load_index(self.store), self.paste, self.events, [])
         self.assertFalse(p["work"])
+
+
+class PluginStateTests(Base):
+    def state(self, text=None, folder=True):
+        home = os.path.join(self.root, "claude")
+        if folder:
+            os.makedirs(os.path.join(home, "plugins"), exist_ok=True)
+        if text is not None:
+            with open(os.path.join(home, "plugins", "installed_plugins.json"), "w", encoding="utf-8") as f:
+                f.write(text)
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": home}):
+            return self.run_scan()["plugin"]
+
+    def test_unknown_without_claude(self):
+        self.assertIsNone(self.state(folder=False))
+
+    def test_missing_and_installed(self):
+        self.assertEqual(self.state(), "missing")
+        self.assertEqual(self.state('{"version":2,"plugins":{"other@x":[{"scope":"user"}]}}'), "missing")
+        self.assertEqual(self.state('{"version":2,"plugins":{"herdr-images@x":[]}}'), "missing")
+        self.assertEqual(self.state('{"version":2,"plugins":{"herdr-images@x":[{"scope":"user"}]}}'), "installed")
+
+    def test_unreadable_list_is_unknown(self):
+        for text in ("{", "[]", "{}", '{"plugins":[]}', '{"plugins":null}'):
+            self.assertIsNone(self.state(text), text)
+
+
+@unittest.skipUnless(Image is not None, "needs Pillow")
+class PillowTests(Base):
+    def make(self, image, name="src.png", edges=(480, 1600), **save):
+        src = os.path.join(self.root, name)
+        image.save(src, **save)
+        jobs = [(os.path.join(self.root, "%d.png" % e), e) for e in edges]
+        orient = scan.orientation(scan.read_head(src))
+        self.assertEqual(scan.PillowResizer().make(src, jobs, orient), [True] * len(jobs))
+        out = []
+        for dst, _ in jobs:
+            with Image.open(dst) as im:
+                out.append(im.convert("RGBA"))
+        return out
+
+    def test_sizes_in_job_order(self):
+        thumb, view = self.make(Image.new("RGB", (3840, 2160), "red"))
+        self.assertEqual((thumb.size, view.size), ((480, 270), (1600, 900)))
+
+    def test_exif_orientation_reaches_every_size(self):
+        im = Image.new("RGB", (2000, 1000), "blue")
+        im.paste("red", (0, 0, 1000, 1000))
+        exif = Image.Exif()
+        exif[0x112] = 6  # turn clockwise: the left half ends on top
+        for out in self.make(im, "src.jpg", exif=exif):
+            self.assertEqual(out.size[0] * 2, out.size[1])
+            top, bottom = (out.getpixel((out.size[0] // 2, out.size[1] * k // 4)) for k in (1, 3))
+            self.assertGreater(top[0], 200)
+            self.assertGreater(bottom[2], 200)
+
+    def test_sixteen_bit_gray_is_not_white(self):
+        im = Image.new("I;16", (800, 400), 32768)
+        (thumb,) = self.make(im, edges=(480,))
+        self.assertAlmostEqual(thumb.getpixel((100, 100))[0], 127, delta=2)
+
+    def test_transparency_is_kept(self):
+        (thumb,) = self.make(Image.new("RGBA", (800, 400), (255, 0, 0, 0)), edges=(480,))
+        self.assertEqual(thumb.getpixel((10, 10))[3], 0)
+
+
+class ChainTests(Base):
+    def test_next_resizer_makes_what_failed(self):
+        class Half(scan.NoResizer):
+            def make(self, src, jobs, orient=1):
+                return [i == 0 for i in range(len(jobs))]
+
+        class Record(FileResizer):
+            seen = []
+
+            def make(self, src, jobs, orient=1):
+                self.seen += jobs
+                return super().make(src, jobs, orient)
+
+        jobs = [(os.path.join(self.root, n), 480) for n in ("a", "b")]
+        last = Record()
+        self.assertEqual(scan.ChainResizer([Half(), last]).make("x", jobs), [True, True])
+        self.assertEqual(last.seen, jobs[1:])
+        self.assertEqual(scan.ChainResizer([Half()]).make("x", jobs), [True, False])
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and Image is not None, "Linux with Pillow")
+    def test_a_failing_imagemagick_falls_back_to_pillow(self):
+        exe = os.path.join(self.root, "magick")
+        with open(exe, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\nexit 1\n")
+        os.chmod(exe, 0o755)
+        self.add_paste("t1", 800, 400)
+        with mock.patch.dict(os.environ, {"PATH": self.root}):
+            out = self.run_scan(resizer=None)
+        self.assertTrue(out["items"][0]["thumb"].endswith(".thumb.png"))
 
 
 if __name__ == "__main__":

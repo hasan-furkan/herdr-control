@@ -17,6 +17,8 @@ export const PAGE_SIZE = 60;
 export const LIVE_IMAGE_DIR = "data/herdr-control/images";
 export const HIDDEN_LINE = "Images are hidden in streaming mode";
 export const PLUGIN_HINT = "Pasted image missing? Install herdr-images (see README), then /reload-plugins.";
+export const PLUGIN_MISSING_HINT = "herdr-images is not installed. Install it (see README), then /reload-plugins.";
+export const PLUGIN_INSTALLED_HINT = "Pasted image missing? Run /reload-plugins in this Claude session.";
 
 const SCAN_SCRIPT = "mods/herdr-control/images/scan.py";
 const SCAN_TIMEOUT_MS = 30000;
@@ -63,6 +65,9 @@ export function validateImageItem(value) {
   };
 }
 
+/** What the scanner knows about the Claude Code plugin: "installed", "missing", or null (unknown). */
+const pluginState = (value) => (value === "installed" || value === "missing" ? value : null);
+
 function sortNewest(items) {
   return items.sort((a, b) => b.at - a.at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 }
@@ -88,6 +93,7 @@ export function validateScan(value) {
     eventDir: dir("event_dir"),
     items: sortNewest(items).slice(0, MAX_IMAGES),
     error: errors[0] ? errors[0].slice(0, 120) : null,
+    plugin: pluginState(value.plugin),
     // true: the scanner's time budget ended, more files wait for another run.
     more: value.more === true,
   };
@@ -242,15 +248,36 @@ const inEventFolder = (path) => typeof path === "string" && /(^|[\\/])image-even
 /**
  * The one-line hint about the Claude Code plugin, or null. Shown for a focused local terminal that runs Claude Code
  * and has no picture the plugin reported yet (a `viewed` item, or a pasted copy from `image-events`; Herdr's own
- * pastes do not count). Never shown in streaming mode.
+ * pastes do not count). Never shown in streaming mode. `plugin` is the scanner's answer and picks the wording.
  */
-export function pluginHint({ terminal, items, agentsList, terminalsList, streaming } = {}) {
+export function pluginHint({ terminal, items, agentsList, terminalsList, streaming, plugin = null } = {}) {
   if (streaming || !terminal || isRemoteTerminal(terminal)) return null;
   const runsClaude = [...(agentsList ?? []), ...(terminalsList ?? [])]
     .some((entry) => entry && entry.address === terminal && isClaudeProgram(entry));
   if (!runsClaude) return null;
   const reported = imagesFor(items, terminal).some((item) => item.kind === "viewed" || inEventFolder(item.path));
-  return reported ? null : PLUGIN_HINT;
+  if (reported) return null;
+  return plugin === "missing" ? PLUGIN_MISSING_HINT : plugin === "installed" ? PLUGIN_INSTALLED_HINT : PLUGIN_HINT;
+}
+
+/**
+ * The empty state of a terminal whose Claude Code has no picture yet, from `pluginHint`'s answer: it names the
+ * missing plugin as the reason instead of asking for a paste that would not show. Null without a hint.
+ */
+export function pluginEmptyState(hint) {
+  if (!hint) return null;
+  if (hint === PLUGIN_INSTALLED_HINT) {
+    return {
+      title: "No images in this terminal",
+      description: "A pasted image appears when its prompt is sent. If it does not, run /reload-plugins in this Claude session.",
+    };
+  }
+  const missing = hint === PLUGIN_MISSING_HINT;
+  return {
+    title: missing ? "Images plugin not installed" : "No images in this terminal",
+    description: `Claude Code images appear here only with the herdr-images plugin. Install it (see README)${
+      missing ? "" : " if it is missing"}, then run /reload-plugins in open Claude sessions.`,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -261,9 +288,14 @@ export function imagesSnapshot() {
   if (isDemo()) return getDemoData().images;
   const data = shared(IMAGES_KEY);
   if (!isObject(data) || data.schema !== IMAGES_SCHEMA || !Array.isArray(data.items)) {
-    return { schema: IMAGES_SCHEMA, items: [], error: null };
+    return { schema: IMAGES_SCHEMA, items: [], error: null, plugin: null };
   }
-  return { schema: IMAGES_SCHEMA, items: data.items, error: typeof data.error === "string" ? data.error : null };
+  return {
+    schema: IMAGES_SCHEMA,
+    items: data.items,
+    error: typeof data.error === "string" ? data.error : null,
+    plugin: pluginState(data.plugin),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -286,8 +318,8 @@ export function startImages(part, cx) {
   let failed = false;
   let lastKey = JSON.stringify(shared(IMAGES_KEY) ?? null);
 
-  function publish(items, error) {
-    const next = { schema: IMAGES_SCHEMA, items, error };
+  function publish(items, error, plugin = imagesSnapshot().plugin) {
+    const next = { schema: IMAGES_SCHEMA, items, error, plugin };
     const key = JSON.stringify(next);
     if (key === lastKey) return;
     lastKey = key;
@@ -337,7 +369,7 @@ export function startImages(part, cx) {
       dirs = { paste: attempt.result.pasteDir, event: attempt.result.eventDir };
       const known = new Set(keepItems().map(imageKey));
       const fresh = attempt.result.items.some((item) => !known.has(imageKey(item)));
-      publish(attempt.result.items, attempt.result.error);
+      publish(attempt.result.items, attempt.result.error, attempt.result.plugin);
       // More files wait: run again at once, but only while runs keep bringing new pictures.
       if (attempt.result.more && fresh) again = true;
       armWatches(taskCx);

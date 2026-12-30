@@ -14,6 +14,7 @@ import {
   imagePath,
   imagesFor,
   isRemoteTerminal,
+  pluginEmptyState,
   pluginHint,
   sectionLimits,
   sizeLabel,
@@ -294,8 +295,16 @@ export function renderImages({
       text: "This terminal runs on another machine. Only images on this computer are shown.",
     }));
   }
-  const hint = pluginHint({ terminal: focusTerminal, items: all, agentsList, terminalsList, streaming });
-  if (hint) notes.push(infoLine({ palette, id: "images-plugin-hint", text: hint }));
+  const hint = pluginHint({ terminal: focusTerminal, items: all, agentsList, terminalsList, streaming, plugin: snapshot?.plugin });
+  if (hint) {
+    notes.push(infoLine({
+      palette,
+      id: "images-plugin-hint",
+      // Nothing to show and the reason is known: say it in full, as a warning.
+      text: mine.length === 0 ? pluginEmptyState(hint).description : hint,
+      tone: snapshot?.plugin === "missing" ? "warn" : "muted",
+    }));
+  }
   if (snapshot?.error) {
     notes.push(infoLine({ palette, id: "images-error", tone: "warn", text: "Image list may be out of date", tooltip: maskError(snapshot.error) }));
   }
@@ -343,9 +352,8 @@ export function renderImages({
         : groups(list.slice(0, cap)));
 
   const newest = shown[0] ?? null;
-  const pastedHint = single
-    ? "Paste an image into this terminal and it appears here. Into Claude Code directly, it needs the herdr-images plugin; run /reload-plugins in open Claude sessions after installing."
-    : "Paste an image into any terminal and it appears here. Into Claude Code directly, it needs the herdr-images plugin; run /reload-plugins in open Claude sessions after installing.";
+  const pastedHint =
+    "Images pasted into Claude Code appear here when the prompt is sent. This needs the herdr-images plugin; run /reload-plugins in open Claude sessions after installing. Images Herdr stores for a terminal appear without it.";
 
   return v_flex()
     .w_full()
